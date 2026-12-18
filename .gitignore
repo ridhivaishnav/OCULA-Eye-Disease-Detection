@@ -1,0 +1,45 @@
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Runtime files
+*.db
+*.sqlite
+*.sqlite3
+tmp_streamlit/
+
+# Datasets and archives
+data/
+_archive/
+*.zip
+*.tar.gz
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Git LFS model will be tracked separately
+
+# Exclude raw evaluation outputs
+assets/results/results.csv
+assets/results/eval_output.txt
+assets/results/validation_results/

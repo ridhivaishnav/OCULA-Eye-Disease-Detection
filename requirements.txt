@@ -1,0 +1,22 @@
+# Core Web Framework & Server
+fastapi>=0.110.0
+uvicorn>=0.29.0
+python-multipart>=0.0.9
+
+# Deep Learning & Computer Vision
+ultralytics>=8.3.0
+torch>=2.2.0
+torchvision>=0.17.0
+opencv-python>=4.9.0
+pillow>=10.0.0
+numpy>=1.26.0
+
+# PDF Screening Report Generation
+reportlab>=4.0.0
+
+# Optional Streamlit UI & Evaluation / Plotting Utilities
+streamlit>=1.35.0
+pandas>=2.2.0
+matplotlib>=3.8.0
+scikit-learn>=1.4.0
+PyYAML>=6.0
