@@ -152,7 +152,7 @@ Times are stored in UTC. The admin page shows them in your browser's time zone.
 
 ## Set everything up from scratch
 
-You need Python 3.12 or newer, Node.js 20 or newer, Git with Git LFS, and free Vercel, Cloudflare and GitHub accounts.
+You need Python 3.12 or newer, Node.js 22 or newer, Git with Git LFS, and free Vercel, Cloudflare and GitHub accounts.
 
 ### 1. Get the code
 

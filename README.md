@@ -218,7 +218,7 @@ python -m pytest
 node --test database/worker.test.mjs
 ```
 
-The Python tests cover screening, uploads, limits, PDF reports, admin access and both databases. The second command tests the database gateway and needs Node.js 20 or newer.
+The Python tests cover screening, uploads, limits, PDF reports, admin access and both databases. The second command tests the database gateway and needs Node.js 22 or newer.
 
 ---
 
