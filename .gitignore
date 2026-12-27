@@ -43,3 +43,7 @@ Thumbs.db
 assets/results/results.csv
 assets/results/eval_output.txt
 assets/results/validation_results/
+
+# Local tool settings
+.claude/
+.vercel/

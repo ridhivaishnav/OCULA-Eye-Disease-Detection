@@ -1,0 +1,18 @@
+-r requirements.txt
+
+# Tests
+pytest>=8
+httpx>=0.27
+httpx2>=2.0
+
+# Training, evaluation, ONNX export and the optional Streamlit interface
+ultralytics>=8.3.0
+torch>=2.2.0
+torchvision>=0.17.0
+onnx>=1.17
+onnxslim>=0.1.71
+streamlit>=1.35.0
+pandas>=2.2.0
+matplotlib>=3.8.0
+scikit-learn>=1.4.0
+PyYAML>=6.0

@@ -2228,7 +2228,7 @@
               </button>
             </div>
             <div style="position:relative; margin-top:4px;">
-              <input type="password" id="admin-pass-input" class="search-box" value="admin123" style="width:100%; padding-right:40px;" placeholder="Password" autocomplete="current-password" onkeydown="if(event.key==='Enter') executeAdminLogin()">
+              <input type="password" id="admin-pass-input" class="search-box" value="" style="width:100%; padding-right:40px;" placeholder="Password" autocomplete="current-password" onkeydown="if(event.key==='Enter') executeAdminLogin()">
               <button type="button" onclick="toggleAdminPassVisibility()" title="Show/Hide Password" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); background:none; border:none; color:var(--text-muted); cursor:pointer;">
                 <svg id="pass-eye-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
@@ -2244,7 +2244,7 @@
         </button>
 
         <div style="font-size:0.75rem; color:var(--text-dim); margin-top:12px;">
-          Default Credentials: <code>admin</code> / <code>admin123</code>
+          First time here? Set a password on the server with <code>python scripts/set_admin_password.py</code>
         </div>
         <div id="admin-login-error" style="color:var(--red-accent); font-size:0.82rem; margin-top:10px; display:none;">
           Invalid username or password
@@ -2425,9 +2425,31 @@
       }
     }
 
-    function processUploadedFile(file) {
+    // Hosted deployments accept about 4 MB per request, so shrink large photos in the browser
+    const MAX_UPLOAD_BYTES = 2.5 * 1024 * 1024;
+
+    async function shrinkIfLarge(file) {
+      if (file.size <= MAX_UPLOAD_BYTES) return file;
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(bitmap.width * scale);
+      canvas.height = Math.round(bitmap.height * scale);
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.92));
+      if (!blob) throw new Error('Could not resize image');
+      return new File([blob], file.name, { type: 'image/jpeg' });
+    }
+
+    async function processUploadedFile(file) {
       if (!file.type.startsWith('image/')) {
         showToast("Please choose a valid image file (JPG or PNG)", "error");
+        return;
+      }
+      try {
+        file = await shrinkIfLarge(file);
+      } catch (err) {
+        showToast("This image could not be read. Please try another photo.", "error");
         return;
       }
       selectedFile = file;
@@ -2531,7 +2553,7 @@
           });
         }
 
-        const data = await response.json();
+        const data = await response.json().catch(() => ({ detail: `Server error (${response.status}). Please try again.` }));
 
         if (!response.ok || data.status !== 'success') {
           throw new Error(data.detail || data.clinical_summary || "Analysis encountered an error");
@@ -2637,12 +2659,34 @@
     // =============================================================
     // ADMIN VIEW: LOAD REAL SQLITE STATISTICS & SCAN HISTORY
     // =============================================================
+    async function adminFetch(path, options = {}) {
+      const res = await fetch(`${API_BASE}${path}`, {
+        ...options,
+        headers: { 'Authorization': `Bearer ${adminToken}` }
+      });
+      if (res.status === 401 && adminToken) {
+        clearAdminSession();
+        showToast("Admin session ended. Please sign in again.", "info");
+      }
+      return res;
+    }
+
+    function clearAdminSession() {
+      adminToken = null;
+      sessionStorage.removeItem('ocula_admin_token');
+      cachedScansList = [];
+      document.getElementById('admin-table-body').innerHTML = '';
+      initAdminView();
+    }
+
     async function loadAdminStats() {
       try {
         const [statsRes, scansRes] = await Promise.all([
-          fetch(`${API_BASE}/api/admin/stats`),
-          fetch(`${API_BASE}/api/admin/scans`)
+          adminFetch('/api/admin/stats'),
+          adminFetch('/api/admin/scans')
         ]);
+
+        if (statsRes.status === 401 || scansRes.status === 401) return;
 
         const statsData = await statsRes.json();
         const scansData = await scansRes.json();
@@ -2742,11 +2786,11 @@
     async function deleteScanRecord(id) {
       if (!confirm(`Delete scan record #${id} from SQLite database?`)) return;
       try {
-        const res = await fetch(`${API_BASE}/api/admin/scans/${id}`, { method: 'DELETE' });
+        const res = await adminFetch(`/api/admin/scans/${id}`, { method: 'DELETE' });
         if (res.ok) {
           showToast(`Scan #${id} deleted`, "info");
           loadAdminStats();
-        } else {
+        } else if (res.status !== 401) {
           showToast("Failed to delete record", "error");
         }
       } catch (err) {
@@ -2821,7 +2865,8 @@
     // =============================================================
     // ADMIN AUTHENTICATION & LOGIN (Restored)
     // =============================================================
-    let adminToken = localStorage.getItem('ocula_admin_token') || null;
+    localStorage.removeItem('ocula_admin_token'); // left by older versions
+    let adminToken = sessionStorage.getItem('ocula_admin_token') || null;
 
     function initAdminView() {
       const loginWrap = document.getElementById('admin-login-wrap');
@@ -2850,17 +2895,9 @@
       }
     }
 
-    function fillAndLoginAdmin() {
-      const userInp = document.getElementById('admin-user-input');
-      const passInp = document.getElementById('admin-pass-input');
-      if (userInp) userInp.value = 'admin';
-      if (passInp) passInp.value = 'admin123';
-      executeAdminLogin();
-    }
-
     async function executeAdminLogin() {
       const user = document.getElementById('admin-user-input').value.trim();
-      const pass = document.getElementById('admin-pass-input').value.trim();
+      const pass = document.getElementById('admin-pass-input').value;
       const errEl = document.getElementById('admin-login-error');
 
       try {
@@ -2872,7 +2909,8 @@
         const data = await res.json();
         if (res.ok && data.status === 'success') {
           adminToken = data.token;
-          localStorage.setItem('ocula_admin_token', adminToken);
+          sessionStorage.setItem('ocula_admin_token', adminToken);
+          document.getElementById('admin-pass-input').value = '';
           if (errEl) errEl.style.display = 'none';
           showToast("Admin login successful!", "success");
           initAdminView();
@@ -2891,10 +2929,12 @@
     }
 
     function executeAdminLogout() {
-      adminToken = null;
-      localStorage.removeItem('ocula_admin_token');
+      fetch(`${API_BASE}/api/admin/logout`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${adminToken}` }
+      }).catch(() => {});
+      clearAdminSession();
       showToast("Logged out of Admin View", "info");
-      initAdminView();
     }
 
   
@@ -2942,7 +2982,7 @@
       statText.innerText = "Initializing...";
       statDot.className = "status-dot dot-init";
 
-      for (let attempt = 0; attempt < 40; attempt++) {
+      for (let attempt = 0; attempt < 90; attempt++) {
         try {
           const res = await fetch(`${API_BASE}/api/health`);
           if (res.ok) {
@@ -2956,12 +2996,11 @@
         } catch (e) {
           // Waiting for backend
         }
-        await new Promise(r => setTimeout(r, 400));
+        await new Promise(r => setTimeout(r, 700));
       }
 
-      // Default fallback
-      statText.innerText = "System Ready";
-      statDot.className = "status-dot dot-ready";
+      statText.innerText = "Model unavailable";
+      statDot.className = "status-dot dot-init";
     }
 
     // Run on startup

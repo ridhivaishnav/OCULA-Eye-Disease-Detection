@@ -1,0 +1,10 @@
+venv/
+.venv/
+.claude/
+data/
+models/best.pt
+notebooks/
+tests/
+assets/results/
+**/__pycache__/
+.env*

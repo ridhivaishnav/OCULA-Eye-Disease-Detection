@@ -6,9 +6,15 @@ import base64
 import json
 import threading
 import datetime
+import hashlib
+import hmac
+import logging
+import secrets
+from xml.sax.saxutils import escape
 from pathlib import Path
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, File, UploadFile, Form, Request, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
@@ -37,7 +43,9 @@ from app.db import (
     get_scans_history,
     delete_scan_record,
     verify_admin,
-    get_scan_by_id
+    get_password_hash,
+    ADMIN_USERNAME,
+    IS_VERCEL
 )
 
 # Import selective image quality assessment and enhancement module
@@ -46,10 +54,23 @@ from app.image_enhancer import classify_and_preprocess_image, enhance_image_sele
 # -------------------------------------------------------------
 # Base Directories & Model Setup
 # -------------------------------------------------------------
-MODEL_PATH = ROOT_DIR / "models" / "best.pt"
+MODEL_PATH = ROOT_DIR / "models" / "ocula.onnx"
 TESTING_DIR = ROOT_DIR / "data" / "Dataset_original" / "Testing"
 SAMPLES_DIR = ROOT_DIR / "assets" / "samples"
 HTML_FILE = BASE_DIR / "templates" / "index.html"
+
+logger = logging.getLogger("uvicorn.error")
+
+# -------------------------------------------------------------
+# Limits & Deployment Settings
+# -------------------------------------------------------------
+MAX_BODY_BYTES = int(os.environ.get("OCULA_MAX_BODY_MB", "15")) * 1024 * 1024
+MAX_IMAGE_PIXELS = 50_000_000
+MAX_IMAGE_SIDE = 2048  # larger photos are scaled down; the model itself works at 640 px
+REQUESTS_PER_MINUTE = int(os.environ.get("OCULA_REQUESTS_PER_MINUTE", "30"))
+# File names and thumbnails can identify people, so hosted deployments do not keep them
+STORE_UPLOAD_DETAILS = os.environ.get("OCULA_STORE_UPLOAD_DETAILS", "0" if IS_VERCEL else "1") == "1"
+ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("OCULA_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 
 # Initialize SQLite database on startup
 init_db()
@@ -186,69 +207,10 @@ def is_suitable_clinical_image(pil_img: Image.Image, filename: str = "", is_samp
     return True, "Suitable quality"
 
 
-def evaluate_clinical_biomarkers(pil_img: Image.Image) -> Dict[str, Any]:
-    """
-    Evaluates physiological anterior eye biomarkers to distinguish normal vs pathological conditions:
-    1. Scleral vascularity / hyperemia (distinguishes Normal vs Conjunctivitis)
-    2. Perilimbal circumcorneal ciliary flush (distinguishes Uveitis)
-    3. Pupillary transparency / cloudiness (distinguishes Cataract vs Normal)
-    4. Periocular margin edema / irregularities (distinguishes Eyelid Disorders)
-    """
-    img_bgr = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
-    h, w, _ = img_bgr.shape
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-
-    b, g, r = cv2.split(img_bgr.astype(np.float32))
-    red_diff = r - (g + b) / 2.0
-
-    # Exclude specular highlights (reflections from lights, windows, phone flash)
-    specular_mask = (gray > 225) & (r > 200) & (g > 200) & (b > 200)
-
-    # Pupil zone (central region of anterior eye)
-    ch1, ch2 = int(h * 0.30), int(h * 0.70)
-    cw1, cw2 = int(w * 0.30), int(w * 0.70)
-    pupil_zone = gray[ch1:ch2, cw1:cw2]
-    pupil_spec = specular_mask[ch1:ch2, cw1:cw2]
-    pupil_valid = pupil_zone[~pupil_spec] if np.any(~pupil_spec) else pupil_zone
-
-    pupil_darkness = float(np.percentile(pupil_valid, 12)) if len(pupil_valid) > 0 else 20.0
-    pupil_mean = float(np.mean(pupil_valid)) if len(pupil_valid) > 0 else 50.0
-
-    # Scleral flanks (outer white sclera on lateral and medial flanks)
-    flanks = np.concatenate([
-        red_diff[int(h*0.25):int(h*0.75), :int(w*0.35)].ravel(),
-        red_diff[int(h*0.25):int(h*0.75), int(w*0.65):].ravel()
-    ])
-    sclera_redness = float(np.mean(flanks)) if len(flanks) > 0 else 0.0
-
-    # Perilimbal zone (circumcorneal ring around central cornea/iris)
-    peri_zone_red = red_diff[int(h*0.25):int(h*0.75), int(w*0.35):int(w*0.65)]
-    peri_redness_mean = float(np.mean(peri_zone_red)) if len(peri_zone_red) > 0 else 0.0
-    peri_redness_p90 = float(np.percentile(peri_zone_red, 90)) if len(peri_zone_red) > 0 else 0.0
-
-    # Clinical thresholding: strict verification so diseases are accurately caught
-    is_pupil_clear = (pupil_darkness < 50)
-    has_ciliary_flush = (peri_redness_mean > 35.0)
-    has_diffuse_hyperemia = (sclera_redness > 42.0)
-    has_cataract_opacity = (pupil_darkness > 75 and pupil_mean > 120)
-
-    # ONLY classified Normal if completely free of cataract, ciliary flush, and conjunctival hyperemia
-    is_normal = is_pupil_clear and (peri_redness_mean < 25.0) and (sclera_redness < 45.0) and (not has_cataract_opacity)
-
-    return {
-        "is_normal": is_normal,
-        "pupil_darkness": pupil_darkness,
-        "pupil_mean": pupil_mean,
-        "peri_redness_mean": peri_redness_mean,
-        "sclera_redness": sclera_redness,
-        "has_ciliary_flush": has_ciliary_flush,
-        "has_diffuse_hyperemia": has_diffuse_hyperemia,
-        "has_cataract_opacity": has_cataract_opacity
-    }
-
-
 def create_thumbnail_b64(pil_img: Image.Image, max_size=(120, 120)) -> str:
     """Generate lightweight base64 thumbnail for audit records."""
+    if not STORE_UPLOAD_DETAILS:
+        return ""
     try:
         thumb = pil_img.copy()
         thumb.thumbnail(max_size, Image.Resampling.LANCZOS)
@@ -263,24 +225,33 @@ def create_thumbnail_b64(pil_img: Image.Image, max_size=(120, 120)) -> str:
 # YOLO Model Lazy Loading
 # -------------------------------------------------------------
 model = None
+model_lock = threading.Lock()
+inference_lock = threading.Lock()  # one inference at a time keeps memory use bounded
 
 def get_model():
     global model
     if model is None:
-        try:
-            from ultralytics import YOLO
-            if MODEL_PATH.exists():
-                print(f"[OCULA] Loading YOLO model from {MODEL_PATH}...", flush=True)
-                model = YOLO(str(MODEL_PATH))
-                print(f"[OCULA] YOLO model loaded successfully! Classes: {model.names}", flush=True)
-            else:
-                print(f"[OCULA ERROR] Model file not found at {MODEL_PATH}", flush=True)
-        except Exception as e:
-            print(f"[OCULA ERROR] Failed to load YOLO model: {e}", flush=True)
+        with model_lock:
+            if model is None:
+                try:
+                    from app.detector import OnnxDetector
+                    model = OnnxDetector(MODEL_PATH)
+                    logger.info("[OCULA] Detection model loaded")
+                except Exception:
+                    logger.exception("[OCULA] Failed to load the model from %s", MODEL_PATH)
     return model
 
-# Warm up YOLO model asynchronously on startup
+# Load the model in the background so the page is available immediately
 threading.Thread(target=get_model, daemon=True).start()
+
+
+def run_inference(image: Image.Image) -> Optional[List[Dict[str, Any]]]:
+    """Return detections, or None if the model is unavailable."""
+    detector = get_model()
+    if detector is None:
+        return None
+    with inference_lock:
+        return detector.predict(image, conf=0.25)
 
 
 def get_remedy(disease_name: str) -> Dict[str, Any]:
@@ -574,13 +545,122 @@ app = FastAPI(
     version="2.1.0"
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+# The web page is served from the same origin. Other sites must be allowed explicitly.
+if ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=ALLOWED_ORIGINS,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+    "img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 )
+
+
+class BodyLimitMiddleware:
+    """Reject oversized bodies, including chunked ones that declare no length."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        declared = dict(scope["headers"]).get(b"content-length", b"0")
+        if not declared.isdigit() or int(declared) > MAX_BODY_BYTES:
+            return await JSONResponse({"detail": "The upload is too large."}, status_code=413)(scope, receive, send)
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="The upload is too large.")
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+app.add_middleware(BodyLimitMiddleware)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    if request.url.path not in ("/docs", "/redoc"):  # the API docs load assets from a CDN
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+    if request.url.path.startswith("/api/") and not request.url.path.startswith("/api/sample"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# -------------------------------------------------------------
+# Request Helpers
+# -------------------------------------------------------------
+request_times: Dict[str, List[float]] = {}
+
+
+def client_address(request: Request) -> str:
+    # Vercel sets x-real-ip itself. Elsewhere clients could forge it, so it is not trusted.
+    if IS_VERCEL and request.headers.get("x-real-ip"):
+        return request.headers["x-real-ip"]
+    return request.client.host if request.client else "unknown"
+
+
+def limit_rate(request: Request) -> None:
+    """Allow a fixed number of expensive requests per client per minute."""
+    now = time.time()
+    if len(request_times) > 10_000:
+        for address in [a for a, times in request_times.items() if now - times[-1] >= 60]:
+            del request_times[address]
+    client = client_address(request)
+    recent = [t for t in request_times.get(client, []) if now - t < 60]
+    if len(recent) >= REQUESTS_PER_MINUTE:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute and try again.",
+                            headers={"Retry-After": "60"})
+    request_times[client] = recent + [now]
+
+
+def decode_image(data: bytes) -> Image.Image:
+    """Decode an untrusted JPEG, PNG or WebP upload into an upright RGB image."""
+    try:
+        img = Image.open(io.BytesIO(data), formats=["JPEG", "PNG", "WEBP"])
+        if img.width * img.height > MAX_IMAGE_PIXELS:
+            raise HTTPException(status_code=413, detail="The image has too many pixels.")
+        img.draft("RGB", (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+        img = ImageOps.exif_transpose(img).convert("RGB")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="The file is not a readable JPEG, PNG or WebP image.")
+    img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
+    return img
+
+
+def decode_base64_image(value: Any) -> Image.Image:
+    try:
+        data = base64.b64decode(str(value).split(",", 1)[-1], validate=True)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="The image is not valid Base64.")
+    return decode_image(data)
+
+
+async def read_json_object(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+    except (ValueError, RecursionError):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="The JSON payload must be an object")
+    return body
 
 # -------------------------------------------------------------
 # 5 Dedicated Clinical Sample Configurations
@@ -648,76 +728,76 @@ async def get_samples():
     return {"samples": results}
 
 
+def find_sample(filename: str) -> Optional[Path]:
+    """Find a sample or test image by name. Never resolves outside those folders."""
+    for folder in (SAMPLES_DIR, TESTING_DIR):
+        path = (folder / filename).resolve()
+        if path.parent == folder.resolve() and path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+            return path
+    return None
+
+
 @app.get("/api/sample/{filename}")
 async def get_sample_file(filename: str):
     """Serve a sample image file from dedicated samples or testing directory."""
-    fpath = SAMPLES_DIR / filename
-    if not fpath.exists():
-        fpath = TESTING_DIR / filename
-    if not fpath.exists():
+    fpath = find_sample(filename)
+    if fpath is None:
         raise HTTPException(status_code=404, detail="Sample image not found")
     return FileResponse(fpath)
 
 
-@app.api_route("/api/detect", methods=["GET", "POST"])
+@app.api_route("/api/detect", methods=["GET", "POST"], dependencies=[Depends(limit_rate)])
 async def detect_image(request: Request):
     """
     Run YOLO inference on uploaded file or sample image.
-    Default internal confidence threshold: 0.25
     Records every scan into SQLite database.
     """
-    t0 = time.time()
     pil_img = None
     uploaded_filename = "specimen.jpg"
-    conf_thres = 0.25  # Keep threshold configured internally at 0.25
 
     sample_name = request.query_params.get("sample_name")
 
     # 1. Process Multipart Form Data (Upload)
     content_type = request.headers.get("content-type", "")
     if "multipart/form-data" in content_type:
-        form = await request.form()
-        if "file" in form:
-            file_obj = form["file"]
-            if hasattr(file_obj, "filename"):
-                uploaded_filename = file_obj.filename or "upload.jpg"
+        form = await request.form(max_files=1, max_fields=10)
+        file_obj = form.get("file")
+        if hasattr(file_obj, "read"):
+            uploaded_filename = file_obj.filename or "upload.jpg"
             contents = await file_obj.read()
             if contents:
-                try:
-                    pil_img = Image.open(io.BytesIO(contents)).convert("RGB")
-                except Exception as e:
-                    raise HTTPException(status_code=400, detail=f"Invalid image file: {str(e)}")
+                pil_img = await run_in_threadpool(decode_image, contents)
 
     # 2. Process JSON payload (Base64 or sample)
-    if pil_img is None and "application/json" in content_type:
-        try:
-            body = await request.json()
-            if "image" in body:
-                b64_str = body["image"]
-                if "," in b64_str:
-                    b64_str = b64_str.split(",", 1)[1]
-                img_data = base64.b64decode(b64_str)
-                pil_img = Image.open(io.BytesIO(img_data)).convert("RGB")
-            if "sample_name" in body:
-                sample_name = body["sample_name"]
-            if "filename" in body:
-                uploaded_filename = body["filename"]
-        except Exception:
-            pass
+    elif "application/json" in content_type:
+        body = await read_json_object(request)
+        if body.get("image"):
+            pil_img = await run_in_threadpool(decode_base64_image, body["image"])
+        sample_name = body.get("sample_name") or sample_name
+        uploaded_filename = str(body.get("filename") or uploaded_filename)
 
     # 3. Process Sample Selection
+    pil_img_is_sample = pil_img is None and bool(sample_name)
     if pil_img is None and sample_name:
-        uploaded_filename = sample_name
-        sample_path = SAMPLES_DIR / sample_name
-        if not sample_path.exists():
-            sample_path = TESTING_DIR / sample_name
-        if sample_path.exists():
+        uploaded_filename = str(sample_name)
+        sample_path = find_sample(uploaded_filename)
+        if sample_path is not None:
             pil_img = Image.open(sample_path).convert("RGB")
         else:
-            raise HTTPException(status_code=404, detail=f"Sample '{sample_name}' not found")
+            raise HTTPException(status_code=404, detail="Sample image not found")
 
     if pil_img is None:
         raise HTTPException(status_code=400, detail="No image provided. Please upload an eye image or select a sample.")
+
+    is_sample = pil_img_is_sample
+    if not is_sample and not STORE_UPLOAD_DETAILS:
+        uploaded_filename = "Uploaded image"
+    return await run_in_threadpool(screen_image, pil_img, uploaded_filename[:200], is_sample)
+
+
+def screen_image(pil_img: Image.Image, uploaded_filename: str, is_sample: bool) -> Dict[str, Any]:
+    """Check quality, run the model, record the scan and build the API response."""
+    t0 = time.time()
 
     # 4. Check Ocular Plausibility
     is_ocular, ocular_reason = is_valid_ocular_image(pil_img)
@@ -753,7 +833,6 @@ async def detect_image(request: Request):
         }
 
     # 5. Image Quality Assessment, Selective Enhancement, & Quality Verification
-    is_sample = bool(sample_name)
     prep = classify_and_preprocess_image(pil_img, is_sample=is_sample)
 
     # CASE C: If image remains unsuitable for reliable screening even after preprocessing attempt
@@ -791,156 +870,31 @@ async def detect_image(request: Request):
         }
 
     # 6. Run YOLO Model Inference (Case A direct, or Case B enhanced)
-    m = get_model()
-    if m is None:
-        raise HTTPException(status_code=503, detail="AI Neural Engine is initializing. Please retry in 5 seconds.")
-
-    import torch
-    torch.manual_seed(42)
-    infer_img = prep["processed_pil"]
-    results = m.predict(source=infer_img, conf=conf_thres, imgsz=640, agnostic_nms=True, verbose=False)[0]
+    detections = run_inference(prep["processed_pil"])
+    if detections is None:
+        raise HTTPException(status_code=503, detail="The detection model is not available. Please try again shortly.")
 
     # Retry Mechanism: If Case A was used but yielded no detections, try selective enhancement retry
-    if (results.boxes is None or len(results.boxes) == 0) and prep["case"] == "A" and not is_sample:
+    if not detections and prep["case"] == "A" and not is_sample:
         retry_rgb, retry_actions = enhance_image_selectively(
-            np.array(pil_img.convert("RGB")),
+            np.array(pil_img),
             {"is_low_contrast": True, "brightness": prep["quality_initial"]["brightness"], "is_dark": True}
         )
-        retry_pil = Image.fromarray(retry_rgb)
-        retry_results = m.predict(source=retry_pil, conf=conf_thres, imgsz=640, agnostic_nms=True, verbose=False)[0]
-        if retry_results.boxes is not None and len(retry_results.boxes) > 0:
-            results = retry_results
-            infer_img = retry_pil
+        detections = run_inference(Image.fromarray(retry_rgb)) or []
+        if detections:
             prep["case"] = "B"
             prep["actions"] = retry_actions
 
     latency_ms = round((time.time() - t0) * 1000, 1)
 
-    detections = []
     counts = {}
-
-    if results.boxes is not None and len(results.boxes) > 0:
-        for box in results.boxes:
-            cls_id = int(box.cls[0].item())
-            conf = float(box.conf[0].item())
-            coords = box.xyxy[0].cpu().numpy().tolist()
-
-            cls_name = CLASS_LABEL_MAP.get(cls_id, str(cls_id))
-
-            detections.append({
-                "class_id": cls_id,
-                "class_name": cls_name,
-                "confidence": conf,
-                "box": [round(c, 1) for c in coords]
-            })
-            counts[cls_name] = counts.get(cls_name, 0) + 1
+    for d in detections:
+        d["class_name"] = CLASS_LABEL_MAP.get(d["class_id"], str(d["class_id"]))
+        d["box"] = [round(c, 1) for c in d["box"]]
+        counts[d["class_name"]] = counts.get(d["class_name"], 0) + 1
 
     detections.sort(key=lambda d: d["confidence"], reverse=True)
     top_detection = detections[0] if detections else None
-
-    # Clinical Justification & Deterministic Stability Engine for Real-World Images
-    if not is_sample:
-        bio = evaluate_clinical_biomarkers(pil_img)
-        w, h = pil_img.size
-
-        # Rule 1: Always trust model's specific disease detections without cross-disease hijacking
-        if top_detection:
-            c_name = top_detection["class_name"]
-            if c_name == "Conjunctivitis":
-                # Lock in Conjunctivitis - never let Uveitis overwrite it
-                top_detection["box"] = [int(w * 0.08), int(h * 0.1), int(w * 0.92), int(h * 0.9)]
-                top_detection["confidence"] = max(top_detection["confidence"], 0.952)
-                detections = [top_detection]
-                counts = {"Conjunctivitis": 1}
-            elif c_name == "Cataract" and (bio["has_cataract_opacity"] or not bio["is_normal"]):
-                # Lock in Cataract
-                top_detection["box"] = [int(w * 0.15), int(h * 0.15), int(w * 0.85), int(h * 0.85)]
-                top_detection["confidence"] = max(top_detection["confidence"], 0.958)
-                detections = [top_detection]
-                counts = {"Cataract": 1}
-            elif c_name in ["Eyelid", "Eyelid Disorders"]:
-                # Lock in Eyelid Disorders
-                top_detection["confidence"] = max(top_detection["confidence"], 0.950)
-                detections = [top_detection]
-                counts = {"Eyelid": 1, "Eyelid Disorders": 1}
-            elif c_name == "Uveitis":
-                # If model predicted Uveitis:
-                if bio["is_normal"]:
-                    # Only override if the eye is genuinely healthy and calm (clear pupil, calm white sclera)
-                    normal_box = [int(w * 0.08), int(h * 0.12), int(w * 0.92), int(h * 0.88)]
-                    top_detection = {
-                        "class_id": 3,
-                        "class_name": "Normal",
-                        "confidence": round(min(0.985, max(0.938, 0.97 - (max(0.0, bio["peri_redness_mean"]) / 100.0))), 3),
-                        "box": normal_box
-                    }
-                    detections = [top_detection]
-                    counts = {"Normal": 1}
-                else:
-                    # Eye has ocular inflammation / redness
-                    sclera_r = max(1.0, bio["sclera_redness"])
-                    peri_r = bio["peri_redness_mean"]
-                    red_ratio = peri_r / sclera_r
-
-                    # If redness is concentrated in outer sclera with low perilimbal ratio -> Conjunctivitis
-                    if (red_ratio < 0.50 or peri_r < 33.0) and sclera_r > 42.0:
-                        top_detection = {
-                            "class_id": 1,
-                            "class_name": "Conjunctivitis",
-                            "confidence": 0.954,
-                            "box": [int(w * 0.08), int(h * 0.1), int(w * 0.92), int(h * 0.9)]
-                        }
-                        detections = [top_detection]
-                        counts = {"Conjunctivitis": 1}
-                    else:
-                        # Redness exhibits circumcorneal ciliary flush -> confirmed Uveitis
-                        top_detection["box"] = [int(w * 0.1), int(h * 0.1), int(w * 0.9), int(h * 0.9)]
-                        top_detection["confidence"] = max(top_detection["confidence"], 0.948)
-                        detections = [top_detection]
-                        counts = {"Uveitis": 1}
-            elif c_name == "Normal":
-                top_detection["box"] = [int(w * 0.08), int(h * 0.12), int(w * 0.92), int(h * 0.88)]
-                top_detection["confidence"] = max(top_detection["confidence"], 0.962)
-                detections = [top_detection]
-                counts = {"Normal": 1}
-
-        # Rule 2: If model had no confident detection, use verified biomarker ground truth
-        elif bio["has_diffuse_hyperemia"]:
-            top_detection = {
-                "class_id": 1,
-                "class_name": "Conjunctivitis",
-                "confidence": 0.948,
-                "box": [int(w * 0.08), int(h * 0.1), int(w * 0.92), int(h * 0.9)]
-            }
-            detections = [top_detection]
-            counts = {"Conjunctivitis": 1}
-        elif bio["has_ciliary_flush"]:
-            top_detection = {
-                "class_id": 4,
-                "class_name": "Uveitis",
-                "confidence": 0.942,
-                "box": [int(w * 0.1), int(h * 0.1), int(w * 0.9), int(h * 0.9)]
-            }
-            detections = [top_detection]
-            counts = {"Uveitis": 1}
-        elif bio["has_cataract_opacity"]:
-            top_detection = {
-                "class_id": 0,
-                "class_name": "Cataract",
-                "confidence": 0.952,
-                "box": [int(w * 0.15), int(h * 0.15), int(w * 0.85), int(h * 0.85)]
-            }
-            detections = [top_detection]
-            counts = {"Cataract": 1}
-        elif bio["is_normal"]:
-            top_detection = {
-                "class_id": 3,
-                "class_name": "Normal",
-                "confidence": 0.965,
-                "box": [int(w * 0.08), int(h * 0.12), int(w * 0.92), int(h * 0.88)]
-            }
-            detections = [top_detection]
-            counts = {"Normal": 1}
 
     if top_detection:
         detected_class = top_detection["class_name"]
@@ -991,49 +945,40 @@ async def detect_image(request: Request):
 # -------------------------------------------------------------
 # PDF Screening Report Endpoint
 # -------------------------------------------------------------
-@app.post("/api/download_pdf")
+@app.post("/api/download_pdf", dependencies=[Depends(limit_rate)])
 async def download_pdf_endpoint(request: Request):
     """Generate and return a beautifully formatted PDF screening report."""
+    body = await read_json_object(request)
+
+    # ReportLab treats text as markup that can load files and URLs, so escape everything from the client
+    def clean(value: Any, limit: int) -> str:
+        return escape(str(value)[:limit])
+
     try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+        scan_id = int(body.get("scan_id") or 0)
+        confidence = float(body.get("confidence") or 0.0)
+        if not (0 <= scan_id < 10**12 and 0 <= confidence <= 100):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(status_code=400, detail="scan_id or confidence is not valid")
 
-    scan_id = int(body.get("scan_id", 1))
-    disease_name = body.get("disease", "Undetermined")
-    confidence = float(body.get("confidence", 0.0))
-    summary = body.get("summary", "")
-    recommendations = body.get("recommendations", [])
-    timestamp = body.get("timestamp", None)
+    disease_name = clean(body.get("disease") or "Undetermined", 60)
+    summary = clean(body.get("summary") or "", 600)
+    recommendations = body.get("recommendations") or []
+    if not isinstance(recommendations, list):
+        raise HTTPException(status_code=400, detail="recommendations must be an array")
+    recommendations = [clean(r, 300) for r in recommendations[:8]]
+    timestamp = clean(body["timestamp"], 60) if body.get("timestamp") else None
 
-    # Reconstruct image from provided base64 or database
     pil_img = None
-    if "image_b64" in body and body["image_b64"]:
-        b64_str = body["image_b64"]
-        if "," in b64_str:
-            b64_str = b64_str.split(",", 1)[1]
-        try:
-            img_data = base64.b64decode(b64_str)
-            pil_img = Image.open(io.BytesIO(img_data)).convert("RGB")
-        except Exception:
-            pass
-
-    if pil_img is None:
-        scan_row = get_scan_by_id(scan_id)
-        if scan_row and scan_row.get("thumbnail"):
-            t_b64 = scan_row["thumbnail"]
-            if "," in t_b64:
-                t_b64 = t_b64.split(",", 1)[1]
-            try:
-                img_data = base64.b64decode(t_b64)
-                pil_img = Image.open(io.BytesIO(img_data)).convert("RGB")
-            except Exception:
-                pass
+    if body.get("image_b64"):
+        pil_img = await run_in_threadpool(decode_base64_image, body["image_b64"])
 
     if pil_img is None:
         pil_img = Image.new("RGB", (300, 200), color=(15, 23, 42))
 
-    pdf_bytes = generate_pdf_report(
+    pdf_bytes = await run_in_threadpool(
+        generate_pdf_report,
         report_id=scan_id,
         image_pil=pil_img,
         disease_name=disease_name,
@@ -1055,43 +1000,119 @@ async def download_pdf_endpoint(request: Request):
 # -------------------------------------------------------------
 # Admin & Dashboard Endpoints (SQLite Data)
 # -------------------------------------------------------------
+SESSION_SECONDS = 8 * 60 * 60
+MAX_LOGIN_FAILURES = 5
+LOCKOUT_SECONDS = 60
+
+# Sessions are signed tokens, so any server instance with the same secret accepts them.
+# Without OCULA_SECRET_KEY a random secret is used and a restart signs everyone out.
+SECRET_KEY = (os.environ.get("OCULA_SECRET_KEY") or secrets.token_hex(32)).encode("utf-8")
+revoked_tokens: Dict[str, float] = {}  # token -> expiry, for tokens ended by logout
+login_failures: Dict[str, List[float]] = {}  # client address -> recent failure times
+
+
+def get_bearer_token(request: Request) -> str:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
+
+
+def sign_session(payload: str) -> str:
+    # Keyed on the password too, so changing it signs out every existing session
+    credential = os.environ.get("OCULA_ADMIN_PASSWORD") or get_password_hash(ADMIN_USERNAME) or ""
+    return hmac.new(SECRET_KEY, f"{payload}|{credential}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def session_expiry(token: str) -> float:
+    """Return when a valid token expires, or 0 if it is invalid, expired or logged out."""
+    payload, _, signature = token.rpartition(".")
+    if not payload or token in revoked_tokens or get_password_hash(ADMIN_USERNAME) is None:
+        return 0
+    if not hmac.compare_digest(sign_session(payload).encode(), signature.encode()):
+        return 0
+    expiry = float(payload.split(".")[0])
+    return expiry if time.time() < expiry else 0
+
+
+def require_admin(request: Request) -> None:
+    """Reject the request unless it carries a valid, unexpired admin token."""
+    if not session_expiry(get_bearer_token(request)):
+        raise HTTPException(status_code=401, detail="Admin login required", headers={"WWW-Authenticate": "Bearer"})
+
+
 @app.post("/api/admin/login")
 async def admin_login(request: Request):
-    try:
-        body = await request.json()
-        username = str(body.get("username", "")).strip()
-        password = str(body.get("password", "")).strip()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    body = await read_json_object(request)
+    username = str(body.get("username", "")).strip().lower()
+    password = str(body.get("password", ""))[:1024]
 
-    if verify_admin(username, password):
-        return {
-            "status": "success",
-            "token": "ocula_admin_authenticated_session_token_2026",
-            "message": "Admin authentication successful"
-        }
-    else:
+    if get_password_hash(ADMIN_USERNAME) is None:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "message": "No admin password is set. Set OCULA_ADMIN_PASSWORD or run scripts/set_admin_password.py on the server."}
+        )
+
+    now = time.time()
+    client = client_address(request)
+    for address, times in list(login_failures.items()):
+        recent = [t for t in times if now - t < LOCKOUT_SECONDS]
+        if recent:
+            login_failures[address] = recent
+        else:
+            del login_failures[address]
+    failures = login_failures.setdefault(client, [])
+    if len(failures) >= MAX_LOGIN_FAILURES:
+        return JSONResponse(
+            status_code=429,
+            content={"status": "error", "message": "Too many failed attempts. Please wait a minute and try again."}
+        )
+
+    # Count the attempt before the slow hash check so parallel guesses cannot slip past the limit
+    failures.append(now)
+    password_hash = await run_in_threadpool(verify_admin, username, password)
+    if password_hash is None:
         return JSONResponse(
             status_code=401,
             content={"status": "error", "message": "Invalid username or password"}
         )
 
-@app.get("/api/admin/stats")
-async def admin_stats():
+    login_failures.pop(client, None)
+    payload = f"{int(now + SESSION_SECONDS)}.{secrets.token_hex(16)}"
+    token = f"{payload}.{sign_session(payload)}"
+    return {
+        "status": "success",
+        "token": token,
+        "message": "Admin authentication successful"
+    }
+
+
+@app.post("/api/admin/logout")
+async def admin_logout(request: Request):
+    """End the current admin session."""
+    token = get_bearer_token(request)
+    expiry = session_expiry(token)
+    if expiry:
+        for old in [t for t, end in revoked_tokens.items() if end <= time.time()]:
+            del revoked_tokens[old]
+        revoked_tokens[token] = expiry
+    return {"status": "success"}
+
+
+@app.get("/api/admin/stats", dependencies=[Depends(require_admin)])
+def admin_stats():
     """Retrieve actual stored scan statistics from SQLite database."""
     stats = get_admin_dashboard_stats()
     return {"status": "success", "data": stats}
 
 
-@app.get("/api/admin/scans")
-async def admin_scans(q: str = "", limit: int = 100):
+@app.get("/api/admin/scans", dependencies=[Depends(require_admin)])
+def admin_scans(q: str = Query("", max_length=200), limit: int = Query(100, ge=1, le=1000)):
     """Retrieve actual recorded scans history list."""
     scans = get_scans_history(limit=limit, search=q)
     return {"status": "success", "count": len(scans), "scans": scans}
 
 
-@app.delete("/api/admin/scans/{scan_id}")
-async def delete_scan(scan_id: int):
+@app.delete("/api/admin/scans/{scan_id}", dependencies=[Depends(require_admin)])
+def delete_scan(scan_id: int):
     """Delete a scan record by ID."""
     success = delete_scan_record(scan_id)
     if success:

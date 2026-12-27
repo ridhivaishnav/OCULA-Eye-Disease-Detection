@@ -1,10 +1,29 @@
 import sqlite3
 import datetime
+import hashlib
+import hmac
+import os
+import secrets
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = ROOT_DIR / "data" / "ocula_scans.db"
+# Vercel only allows writes to /tmp, which is temporary and separate for each running instance
+IS_VERCEL = bool(os.environ.get("VERCEL"))
+DB_PATH = Path(os.environ.get("OCULA_DB_PATH") or (
+    "/tmp/ocula_scans.db" if IS_VERCEL else ROOT_DIR / "data" / "ocula_scans.db"))
+SEED_DEMO_DATA = os.environ.get("OCULA_DEMO_DATA") == "1"
+
+ADMIN_USERNAME = "admin"
+LEGACY_DEFAULT_PASSWORD = "admin123"
+MIN_PASSWORD_LENGTH = 10
+HASH_PREFIX = "scrypt$"
+
+
+def hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1)
+    return f"{HASH_PREFIX}{salt.hex()}${digest.hex()}"
 
 def get_connection():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -34,15 +53,25 @@ def init_db():
             password TEXT NOT NULL
         )
     """)
-    # Ensure default admin user
-    cursor.execute("SELECT id FROM admin_users WHERE username = 'admin'")
-    if not cursor.fetchone():
-        cursor.execute("INSERT INTO admin_users (username, password) VALUES ('admin', 'admin123')")
+    # Older versions stored plain-text passwords and a shared default account.
+    # Remove the default and hash anything else. There is no default password:
+    # set one with scripts/set_admin_password.py.
+    cursor.execute("SELECT id, password FROM admin_users")
+    for row in cursor.fetchall():
+        if row["password"].startswith(HASH_PREFIX):
+            continue
+        if row["password"].strip() == LEGACY_DEFAULT_PASSWORD:
+            cursor.execute("DELETE FROM admin_users WHERE id = ?", (row["id"],))
+        else:
+            cursor.execute(
+                "UPDATE admin_users SET password = ? WHERE id = ?",
+                (hash_password(row["password"].strip()), row["id"])
+            )
 
-    # Seed initial scans if table is empty so dashboard has initial data
+    # Optional made-up scans for demonstrating the dashboard
     cursor.execute("SELECT COUNT(*) as count FROM scans")
     count = cursor.fetchone()["count"]
-    if count == 0:
+    if count == 0 and SEED_DEMO_DATA:
         seed_data = [
             ("2026-10-31 10:14:22", "cataract_sample.jpg", "Cataract", 99.6, 14.8, "detected"),
             ("2026-10-31 10:35:10", "conjunctivitis_sample.jpg", "Conjunctivitis", 99.5, 13.2, "detected"),
@@ -63,6 +92,14 @@ def init_db():
 
     conn.commit()
     conn.close()
+
+    # Hosted deployments set the admin password through the environment
+    env_password = os.environ.get("OCULA_ADMIN_PASSWORD")
+    if env_password:
+        if len(env_password) >= MIN_PASSWORD_LENGTH:
+            set_admin_password(env_password)
+        else:
+            print(f"[OCULA] OCULA_ADMIN_PASSWORD ignored: use at least {MIN_PASSWORD_LENGTH} characters.", flush=True)
 
 def save_scan_record(filename: str, disease: str, confidence: float, latency_ms: float, status: str, thumbnail: str = "") -> int:
     conn = get_connection()
@@ -161,28 +198,30 @@ def delete_scan_record(scan_id: int) -> bool:
     conn.close()
     return success
 
-def verify_admin(username: str, password: str) -> bool:
-    if not username or not password:
-        return False
-    u = str(username).strip().lower()
-    p = str(password).strip()
-    
-    # Accept standard admin credentials and common variations
-    valid_passwords = {"admin123", "admin", "admin@123", "password", "123456", "admin 123"}
-    if u == "admin" and (p in valid_passwords or p.lower() in valid_passwords):
-        return True
-
+def set_admin_password(password: str) -> None:
+    """Create the admin account or replace its password."""
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"The password must be at least {MIN_PASSWORD_LENGTH} characters.")
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM admin_users WHERE LOWER(TRIM(username)) = ? AND TRIM(password) = ?", (u, p))
-    user = cursor.fetchone()
+    conn.execute(
+        "INSERT INTO admin_users (username, password) VALUES (?, ?) "
+        "ON CONFLICT(username) DO UPDATE SET password = excluded.password",
+        (ADMIN_USERNAME, hash_password(password))
+    )
+    conn.commit()
     conn.close()
-    return user is not None
 
-def get_scan_by_id(scan_id: int) -> Optional[Dict[str, Any]]:
+def get_password_hash(username: str) -> Optional[str]:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT id, timestamp, filename, disease, confidence, latency_ms, status, thumbnail FROM scans WHERE id = ?', (scan_id,))
-    row = cursor.fetchone()
+    row = conn.execute("SELECT password FROM admin_users WHERE username = ?", (username,)).fetchone()
     conn.close()
-    return dict(row) if row else None
+    return row["password"] if row else None
+
+def verify_admin(username: str, password: str) -> Optional[str]:
+    """Return the stored password hash if the credentials are correct, otherwise None."""
+    stored = get_password_hash(username)
+    # Hash even for unknown users so response time does not reveal valid usernames
+    salt = bytes.fromhex(stored.split("$")[1]) if stored else bytes(16)
+    candidate = hash_password(password, salt)
+    return stored if stored and hmac.compare_digest(candidate, stored) else None
+
