@@ -192,7 +192,7 @@ This needs `assets/results/results.csv`, which is not committed.
 
 The web app runs the model with ONNX Runtime (`models/ocula.onnx`), so production needs only `requirements.txt`, not PyTorch. Regenerate that file from `best.pt` with `python scripts/export_onnx.py`.
 
-To host it on Vercel, import the repository and enable **Git LFS** in the project's Git settings. `vercel.json` holds the rest of the configuration. The app also runs on any server with Uvicorn (use a single process, behind HTTPS).
+To host it on Vercel, import the repository. `vercel.json` holds the configuration, and its build step (`scripts/fetch_model.py`) downloads the model from this repository's Git LFS storage. Change the repository name in that script if you use a fork with a different model. The app also runs on any server with Uvicorn (use a single process, behind HTTPS).
 
 | Variable | Purpose | Default |
 |---|---|---|
