@@ -3,7 +3,7 @@
 // There is no shared password. Every request must carry the short-lived OIDC token that
 // Vercel signs for one specific project and environment, set by the variables:
 //   VERCEL_TEAM     team slug, e.g. "my-team"
-//   VERCEL_PROJECT  project name, e.g. "ocula-eye-screening"
+//   VERCEL_PROJECT  project name, e.g. "ocula-eye-detection"
 
 const KEY_CACHE_MS = 60 * 60 * 1000;
 let keyCache = { issuer: "", expires: 0, keys: [] };

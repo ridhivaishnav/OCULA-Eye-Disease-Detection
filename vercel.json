@@ -1,4 +1,5 @@
 {
+  "regions": ["bom1"],
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "fastapi",
   "buildCommand": "python3 scripts/fetch_model.py",

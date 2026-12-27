@@ -42,14 +42,14 @@ The app has no database password. Vercel adds a short-lived signed token to ever
 
 | Part | Platform | Name | Free plan notes |
 |---|---|---|---|
-| Website and model | [Vercel](https://vercel.com) Hobby | project `ocula-eye-screening`, region `bom1` (Mumbai) | Personal, non-commercial use. Functions are limited to 500 MB; this one is about 470 MB |
+| Website and model | [Vercel](https://vercel.com) Hobby | project `ocula-eye-detection`, region `bom1` (Mumbai) | Personal, non-commercial use. Functions are limited to 500 MB; this one is about 470 MB |
 | Database gateway | [Cloudflare Workers](https://workers.cloudflare.com) | Worker `ocula-history` | Daily request allowance |
 | Scan history | [Cloudflare D1](https://developers.cloudflare.com/d1/) | database `ocula-history` | Daily read and write allowance, limited storage |
 | Code and model files | [GitHub](https://github.com/ridhivaishnav/OCULA-Eye-Disease-Detection) | branch `master` | Model files use Git LFS, which has storage and bandwidth quotas |
 
 Plan limits change, so check the [Vercel](https://vercel.com/pricing), [Workers](https://developers.cloudflare.com/workers/platform/pricing/) and [D1](https://developers.cloudflare.com/d1/platform/pricing/) pricing pages.
 
-Live site: <https://ocula-eye-screening.vercel.app>
+Live site: <https://ocula-eye-detection.vercel.app>
 
 ## Settings
 
@@ -99,24 +99,17 @@ git commit -m "Describe the change"
 git push origin master
 ```
 
-### 2. Deploy
+### 2. Vercel deploys it
 
-**Pushing alone does not update the live site.** The Vercel account does not have write access to the GitHub repository, so the two are not linked. Ask Vercel to build the latest `master`:
+The Vercel project is connected to the GitHub repository, so every push to `master` updates the live site. Follow the build under **Deployments** in Vercel. Other branches get a private preview, which cannot reach the scan history.
 
-```bash
-npx vercel login
-npx vercel api /v13/deployments -X POST --scope <vercel-team-slug> --input scripts/vercel_deploy.json
-```
-
-The **Redeploy** button in the dashboard rebuilds the *same* commit. Use it after changing settings, not to publish new code.
-
-**To deploy automatically on every push**, the repository owner can add the Vercel account's GitHub user as a collaborator with write access and install the [Vercel GitHub app](https://github.com/apps/vercel). Then connect the repository under **Settings > Git**.
+After changing a setting, use **Redeploy** on the latest deployment instead of pushing.
 
 ### 3. Check it
 
 ```bash
-curl https://ocula-eye-screening.vercel.app/api/health
-curl -X POST "https://ocula-eye-screening.vercel.app/api/detect?sample_name=cataract_sample.jpg"
+curl https://ocula-eye-detection.vercel.app/api/health
+curl -X POST "https://ocula-eye-detection.vercel.app/api/detect?sample_name=cataract_sample.jpg"
 ```
 
 The first request after a quiet period is slower while the model loads. If a release is bad, use **Deployments > Instant Rollback** in Vercel.
@@ -162,7 +155,7 @@ git clone https://github.com/ridhivaishnav/OCULA-Eye-Disease-Detection.git
 cd OCULA-Eye-Disease-Detection
 ```
 
-If you use your own copy of the repository, change `REPOSITORY` in `scripts/fetch_model.py` and `org`/`repo` in `scripts/vercel_deploy.json`.
+If you use your own copy of the repository, change `REPOSITORY` in `scripts/fetch_model.py`.
 
 ### 2. Create the database
 
@@ -172,7 +165,7 @@ npx wrangler login
 npx wrangler d1 create ocula-history --location apac
 ```
 
-In `database/wrangler.jsonc`, fill in:
+`database/wrangler.jsonc` holds the live site's values. Replace them with your own:
 
 - `database_id`: printed by the last command
 - `VERCEL_TEAM`: your team slug, the first part of your dashboard address (`vercel.com/<team-slug>`)
@@ -193,9 +186,8 @@ Note the address it prints, such as `https://ocula-history.<your-subdomain>.work
 1. In Vercel, choose **Add New > Project** and import the GitHub repository. The name must match `VERCEL_PROJECT`. Keep the detected FastAPI settings; `vercel.json` supplies the rest.
 2. Under **Environment Variables**, add `OCULA_HISTORY_URL` (the gateway address) and `OCULA_ADMIN_PASSWORD`.
 3. Choose **Deploy**.
-4. Under **Settings > Functions**, pick the region nearest your visitors, then redeploy.
 
-If you cannot import the repository because it belongs to someone else, create an empty project and deploy it with the command in [Publish a new version](#2-deploy).
+The servers run in Mumbai. To move them, change `regions` in `vercel.json` to the [Vercel region](https://vercel.com/docs/regions) nearest your visitors.
 
 ### 4. Check it
 

@@ -2,7 +2,7 @@
 
 AI-powered anterior ocular screening system built with **YOLOv8**, **FastAPI**, **OpenCV**, and **SQLite** to detect and classify five eye conditions from eye photographs, assess image quality with selective enhancement, and generate downloadable clinical-style PDF screening reports.
 
-**Live site:** <https://ocula-eye-screening.vercel.app>
+**Live site:** <https://ocula-eye-detection.vercel.app>
 
 | Guide | Covers |
 |---|---|
@@ -111,8 +111,7 @@ Ocular conditions such as cataracts, uveitis, conjunctivitis, and eyelid disorde
 │   ├── export_onnx.py              # Converts best.pt to ocula.onnx
 │   ├── fetch_model.py              # Vercel build step that downloads the model
 │   ├── generate_results_plot.py    # Training plot from results.csv
-│   ├── set_admin_password.py       # Sets the admin password for local use
-│   └── vercel_deploy.json          # Deployment request for the live site
+│   └── set_admin_password.py       # Sets the admin password for local use
 └── tests/test_app.py               # API tests
 ```
 

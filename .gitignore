@@ -47,3 +47,4 @@ assets/results/validation_results/
 # Local tool settings
 .claude/
 .vercel/
+.wrangler/

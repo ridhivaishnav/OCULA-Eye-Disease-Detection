@@ -1,5 +1,5 @@
 {
-  // Fill in the three values marked <...> before running wrangler. See docs/DEPLOYMENT.md.
+  // These values belong to the live site and are not secret. To host your own copy, see docs/DEPLOYMENT.md.
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "ocula-history",
   "main": "worker.js",
@@ -8,10 +8,10 @@
   "preview_urls": false,
   "observability": { "enabled": true },
   "vars": {
-    "VERCEL_TEAM": "<vercel-team-slug>",
-    "VERCEL_PROJECT": "<vercel-project-name>"
+    "VERCEL_TEAM": "ridhivaishnav",
+    "VERCEL_PROJECT": "ocula-eye-detection"
   },
   "d1_databases": [
-    { "binding": "DB", "database_name": "ocula-history", "database_id": "<d1-database-id>" }
+    { "binding": "DB", "database_name": "ocula-history", "database_id": "03ada50d-7ea7-4898-8446-85d9dae1aaa0" }
   ]
 }
