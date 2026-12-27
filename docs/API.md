@@ -1,6 +1,6 @@
 # OCULA API Reference
 
-Served by `app/server.py`, by default at `http://localhost:8501`. FastAPI also generates interactive docs at [`/docs`](http://localhost:8501/docs), which leave out the admin endpoints.
+Served by `app/server.py`, by default at `http://localhost:8501`. The live site is `https://ocula-eye-detection.vercel.app`. FastAPI also generates interactive docs at [`/docs`](http://localhost:8501/docs), which leave out the admin endpoints.
 
 > The admin statistics, history and delete endpoints require an [admin token](#admin-endpoints). All other endpoints are public. See [Security notes](#security-notes).
 

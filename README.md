@@ -7,6 +7,8 @@ AI-powered anterior ocular screening system built with **YOLOv8**, **FastAPI**, 
 | Guide | Covers |
 |---|---|
 | This page | What OCULA does, running it on your computer, tests, model results, limitations |
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Plain-language guide: screening a photo, reading results, the admin page, passwords and accounts |
+| [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | The screening steps and thresholds, how the model was trained, what is stored, protections |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Hosting on Vercel and Cloudflare, settings, admin access, releases, backups, troubleshooting |
 | [docs/API.md](docs/API.md) | Every endpoint, response fields, errors and security notes |
 
@@ -14,7 +16,7 @@ AI-powered anterior ocular screening system built with **YOLOv8**, **FastAPI**, 
 
 ## Project Overview
 
-**OCULA** is an end-to-end computer vision web application designed for rapid preliminary screening of external and anterior eye conditions. Users can upload an eye photograph or select curated clinical sample images to receive real-time bounding-box localization, confidence scoring, care recommendations, and a one-page PDF screening report. A private admin page tracks scan history, disease distribution and high-risk cases.
+**OCULA** is an end-to-end computer vision web application designed for rapid preliminary screening of external and anterior eye conditions. Users can upload an eye photograph or select curated clinical sample images to receive real-time bounding-box localization, confidence scoring, care recommendations, and a one-page PDF screening report. A private admin page tracks scan history, results per condition and average confidence.
 
 ### Detectable Classes (5 Categories)
 1. **Cataract** — Lens clouding and central pupillary opacity
@@ -61,7 +63,7 @@ Ocular conditions such as cataracts, uveitis, conjunctivitis, and eyelid disorde
   - *Case B:* Suboptimal images undergo selective enhancement (adaptive gamma, CLAHE, bilateral filter, unsharp mask) and re-verification.
   - *Case C:* Severely degraded or non-ocular images are safely rejected with clear guidance.
 - **One-Click PDF Screening Reports:** Generates a formatted single-page PDF containing the uploaded image, prediction summary, condition overview, care recommendations, and medical disclaimer.
-- **Admin Analytics Dashboard:** Private, unlinked page at `/admin` tracking total scans, daily scans, average confidence, high-risk cases (`Cataract` / `Uveitis`), and searchable scan history.
+- **Admin Analytics Dashboard:** Private, unlinked page at `/admin` with total scans, scans per condition, average confidence and a searchable scan history. The API also returns today's scans and high-risk cases (`Cataract` / `Uveitis`).
 - **Built-in Sample Screening:** Ships with 5 clinical sample images (`assets/samples/`) for instant testing without external datasets.
 
 ---
@@ -100,7 +102,9 @@ Ocular conditions such as cataracts, uveitis, conjunctivitis, and eyelid disorde
 │   └── results/results.png         # Training curves
 ├── docs/
 │   ├── API.md
-│   └── DEPLOYMENT.md
+│   ├── DEPLOYMENT.md
+│   ├── HOW_IT_WORKS.md
+│   └── USER_GUIDE.md
 ├── models/
 │   ├── best.pt                     # Trained YOLOv8 weights (130.4 MB, Git LFS)
 │   └── ocula.onnx                  # Same model for the web app (130.1 MB, Git LFS)
@@ -261,6 +265,7 @@ Evaluated on **250 test images** across all 5 classes with `scripts/evaluate_mod
 
 - **Confidence is not a probability of disease.** The app shows the model's own score for its top detection. The model can be confidently wrong, especially on photos unlike its training data.
 - **Boxes do not pinpoint the problem area.** With the bundled samples, the model's box covers nearly the whole image. Read it as a label for the photo, not the location of a lesion.
+- **The Uveitis score may be too optimistic.** Altered copies of Uveitis photos were added before the data was split. See [What this means for the results](docs/HOW_IT_WORKS.md#what-this-means-for-the-results).
 - **The non-eye check is basic.** It only rejects mostly white, nearly uniform, or very dark images, so other non-eye photos can still receive a result.
 - **Photos are not kept on the hosted site.** Its history records results only, so past photos cannot be reviewed.
 - **Not for real patient data.** See [Security notes](docs/API.md#security-notes).

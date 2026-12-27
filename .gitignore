@@ -48,3 +48,6 @@ assets/results/validation_results/
 .claude/
 .vercel/
 .wrangler/
+
+# Scan history backups
+database/backup*.sql

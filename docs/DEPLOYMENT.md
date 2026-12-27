@@ -1,6 +1,6 @@
 # Hosting OCULA from end to end
 
-This guide covers how the live site is put together, how to run it day to day, and how to rebuild it from nothing.
+This guide covers how the live site is put together, how to run it day to day, and how to rebuild it from nothing. For everyday use without commands, see the [user guide](USER_GUIDE.md).
 
 - [How it fits together](#how-it-fits-together)
 - [What is hosted where](#what-is-hosted-where)
@@ -33,7 +33,7 @@ What happens when someone screens a photo:
 
 1. The browser shrinks files over 2.5 MB, because Vercel accepts at most 4.5 MB per request, and sends the photo to `/api/detect`.
 2. The app checks its size, type and quality, then runs the model.
-3. The app saves one row to the database: time, condition, confidence, processing time and status. **The photo and its file name are not saved.**
+3. The app saves one row to the database: time, condition, confidence, processing time and status. **An uploaded photo and its file name are not saved.** Built-in samples are saved under their sample name.
 4. The visitor gets the result. If the database is unreachable the visitor still gets a result, but that scan is not recorded.
 
 The app has no database password. Vercel adds a short-lived signed token to every request, and the gateway accepts only tokens issued to this project's production site. Preview deployments, other projects and anonymous callers get `401`.
@@ -49,7 +49,14 @@ The app has no database password. Vercel adds a short-lived signed token to ever
 
 Plan limits change, so check the [Vercel](https://vercel.com/pricing), [Workers](https://developers.cloudflare.com/workers/platform/pricing/) and [D1](https://developers.cloudflare.com/d1/platform/pricing/) pricing pages.
 
-Live site: <https://ocula-eye-detection.vercel.app>
+| | Address |
+|---|---|
+| Public site | <https://ocula-eye-detection.vercel.app> |
+| Admin page | <https://ocula-eye-detection.vercel.app/admin> |
+| Gateway | `https://ocula-history.ridhivaishnav.workers.dev`. Answers only the live site |
+| Vercel project | <https://vercel.com/ridhivaishnav/ocula-eye-detection> |
+
+All of it belongs to the repository owner's accounts. See [Accounts and access](USER_GUIDE.md#accounts-and-access).
 
 ## Settings
 
@@ -58,8 +65,8 @@ Set these in Vercel under **Project > Settings > Environment Variables**, for **
 | Variable | On the live site | Purpose |
 |---|---|---|
 | `OCULA_HISTORY_URL` | set | Address of the gateway, without a trailing slash. Not a secret. Without it, history falls back to a temporary file |
-| `OCULA_ADMIN_PASSWORD` | **set this yourself** | Password for `/admin`, at least 10 characters. The page does not exist until it is set |
-| `OCULA_SECRET_KEY` | optional | Signs admin sessions. If unset, a key is derived from the admin password |
+| `OCULA_ADMIN_PASSWORD` | set, known only to the owner | Password for `/admin`, at least 10 characters. The page does not exist until it is set |
+| `OCULA_SECRET_KEY` | not set (optional) | Signs admin sessions. If unset, a key is derived from the admin password |
 
 These work everywhere and have sensible defaults:
 
@@ -79,8 +86,8 @@ These work everywhere and have sensible defaults:
 The public site has no link to or mention of the admin page. It lives at `/admin`, is hidden from search engines, and returns "not found" until a password is set.
 
 1. Open the project in Vercel, then **Settings > Environment Variables**.
-2. Add `OCULA_ADMIN_PASSWORD` for **Production**. Use a long, unique password from a password manager and mark it **Sensitive**.
-3. Redeploy: **Deployments**, then the menu on the latest one, then **Redeploy**.
+2. Add `OCULA_ADMIN_PASSWORD` for **Production**. Use a long, unique password from a password manager and keep the type on **Secret**, so nobody can read it back.
+3. Choose **Redeploy** if Vercel offers it after saving. Otherwise open **Deployments**, then the menu on the latest one, then **Redeploy**.
 4. Open `https://<your-site>/admin` and sign in as `admin`.
 
 This repository is public, so assume people can learn that `/admin` exists. **The password is what keeps them out**, so choose a strong one and do not share it. After 5 wrong attempts in a minute an address has to wait. Sessions last 8 hours.
@@ -116,7 +123,15 @@ The first request after a quiet period is slower while the model loads. If a rel
 
 ## Look after the database
 
-Sign in once with `npx wrangler login`, using the Cloudflare account that owns the database. You can also browse the data in the Cloudflare dashboard under **Storage & databases > D1**.
+The simplest way to look at the data is the Cloudflare dashboard, under **Storage & databases > D1 > ocula-history**.
+
+For the commands below, sign in with the Cloudflare account that owns the database, and run them from the `database` folder:
+
+```bash
+cd database
+npx wrangler login
+npx wrangler whoami    # check that it is the right account
+```
 
 ```bash
 # Latest scans
@@ -125,7 +140,7 @@ npx wrangler d1 execute ocula-history --remote --command "SELECT id, timestamp, 
 # Scans per condition
 npx wrangler d1 execute ocula-history --remote --command "SELECT disease, COUNT(*) AS scans FROM scans GROUP BY disease"
 
-# Back up to a file (do not commit it)
+# Back up to a file (Git ignores database/backup*.sql)
 npx wrangler d1 export ocula-history --remote --output backup.sql
 
 # See how far back the database can be restored
@@ -142,6 +157,21 @@ npx wrangler d1 execute ocula-history --remote --command "DELETE FROM scans WHER
 ```
 
 Times are stored in UTC. The admin page shows them in your browser's time zone.
+
+To go back to an earlier state, for example after deleting scans by mistake, restore to a time within the last 7 days (the free plan's limit). **This replaces the current data**, so back up first:
+
+```bash
+npx wrangler d1 time-travel restore ocula-history --timestamp 2026-12-27T14:00:00Z
+```
+
+After changing `worker.js`, publish it. Pushing to GitHub does not update the gateway:
+
+```bash
+node --test worker.test.mjs
+npx wrangler deploy
+```
+
+On a shared computer, finish with `npx wrangler logout`.
 
 ## Set everything up from scratch
 
@@ -179,13 +209,17 @@ npx wrangler deploy
 cd ..
 ```
 
-Note the address it prints, such as `https://ocula-history.<your-subdomain>.workers.dev`. Opening it shows `{"error":"Not found"}`, which is expected.
+The first Worker in a new Cloudflare account also needs a free `workers.dev` name. Wrangler suggests the name of the current folder, `database`, which is taken. Enter another name when asked. If it stops with an error instead, open **Compute > Workers & Pages** in the Cloudflare dashboard, set the subdomain there, and run `npx wrangler deploy` again.
+
+Note the address it prints, such as `https://ocula-history.<your-subdomain>.workers.dev`. It can take a few minutes to start working. Opening it then shows `{"error":"Not found"}`, which is expected.
 
 ### 3. Create the website
 
-1. In Vercel, choose **Add New > Project** and import the GitHub repository. The name must match `VERCEL_PROJECT`. Keep the detected FastAPI settings; `vercel.json` supplies the rest.
-2. Under **Environment Variables**, add `OCULA_HISTORY_URL` (the gateway address) and `OCULA_ADMIN_PASSWORD`.
-3. Choose **Deploy**.
+1. Sign in to Vercel with the GitHub account that owns the repository, and choose the free **Hobby** plan.
+2. Choose **Add New > Project** and install the Vercel app on GitHub when asked. Pick **Only select repositories** and this repository.
+3. Import the repository. The name must match `VERCEL_PROJECT`. Keep the detected FastAPI settings; `vercel.json` supplies the rest.
+4. Under **Environment Variables**, add `OCULA_HISTORY_URL` (the gateway address) and `OCULA_ADMIN_PASSWORD`, both for **Production**.
+5. Choose **Deploy**. A new account may have to confirm a code sent by email first.
 
 The servers run in Mumbai. To move them, change `regions` in `vercel.json` to the [Vercel region](https://vercel.com/docs/regions) nearest your visitors.
 
@@ -219,6 +253,9 @@ Commit both files in `models/`, push and deploy. The export keeps the same weigh
 | Build fails with a checksum or download error | `ocula.onnx` was not pushed through Git LFS (`git lfs ls-files` should list it), or the repository is private or over its LFS bandwidth |
 | Build says the function is too large | A dependency grew. Keep PyTorch and Ultralytics out of `requirements.txt` |
 | "Model unavailable" on the page | See the Vercel runtime logs. Locally, run `git lfs pull` |
+| Gateway address does not open at all | A new `workers.dev` name needs a few minutes. Otherwise check the Worker in Cloudflare |
+| Site shows "503" or says it is paused | The Vercel project is paused, by hand or by a usage limit. Check its **Overview** page |
+| A push did not update the site | Check **Deployments** for a failed build, and **Settings > Git** for the connected repository |
 | "Too many requests" | The per-visitor limit. Wait a minute or raise `OCULA_REQUESTS_PER_MINUTE` |
 
 ## Hosting elsewhere
