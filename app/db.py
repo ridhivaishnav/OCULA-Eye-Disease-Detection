@@ -2,22 +2,30 @@ import sqlite3
 import datetime
 import hashlib
 import hmac
+import json
 import os
 import secrets
+import urllib.request
+from contextvars import ContextVar
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 # Vercel only allows writes to /tmp, which is temporary and separate for each running instance
 IS_VERCEL = bool(os.environ.get("VERCEL"))
 DB_PATH = Path(os.environ.get("OCULA_DB_PATH") or (
     "/tmp/ocula_scans.db" if IS_VERCEL else ROOT_DIR / "data" / "ocula_scans.db"))
+# Address of the hosted database gateway. When empty, scans are stored in the local file above.
+HISTORY_URL = os.environ.get("OCULA_HISTORY_URL", "").rstrip("/")
+# Identity token that Vercel adds to each request. It authenticates the app to the gateway.
+vercel_token: ContextVar[str] = ContextVar("vercel_token", default="")
 SEED_DEMO_DATA = os.environ.get("OCULA_DEMO_DATA") == "1"
 
 ADMIN_USERNAME = "admin"
 LEGACY_DEFAULT_PASSWORD = "admin123"
 MIN_PASSWORD_LENGTH = 10
 HASH_PREFIX = "scrypt$"
+SCAN_COLUMNS = "id, timestamp, filename, disease, confidence, latency_ms, status, thumbnail"
 
 
 def hash_password(password: str, salt: Optional[bytes] = None) -> str:
@@ -25,13 +33,67 @@ def hash_password(password: str, salt: Optional[bytes] = None) -> str:
     digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1)
     return f"{HASH_PREFIX}{salt.hex()}${digest.hex()}"
 
+# -------------------------------------------------------------
+# Storage backends: a local SQLite file, or a hosted Cloudflare D1 database
+# reached through the gateway in database/worker.js. Both speak the same SQL.
+# -------------------------------------------------------------
+Statement = Tuple[str, Sequence[Any]]
+
+
 def get_connection():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
 
+
+def run_local(statements: Sequence[Statement]) -> List[Dict[str, Any]]:
+    conn = get_connection()
+    try:
+        with conn:
+            results = []
+            for sql, params in statements:
+                cursor = conn.execute(sql, params)
+                results.append({
+                    "rows": [dict(r) for r in cursor.fetchall()],
+                    "last_id": cursor.lastrowid,
+                    "changes": cursor.rowcount,
+                })
+            return results
+    finally:
+        conn.close()
+
+
+def run_hosted(statements: Sequence[Statement]) -> List[Dict[str, Any]]:
+    body = json.dumps({"statements": [{"sql": sql, "params": list(params)} for sql, params in statements]})
+    request = urllib.request.Request(
+        f"{HISTORY_URL}/query",
+        data=body.encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {vercel_token.get()}",
+            "Content-Type": "application/json",
+            "User-Agent": "ocula",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)["results"]
+
+
+def run(*statements: Statement) -> List[Dict[str, Any]]:
+    """Run all statements in one transaction and return their rows, last_id and changes."""
+    return run_hosted(statements) if HISTORY_URL else run_local(statements)
+
+
+def current_timestamp() -> str:
+    # Hosted servers run in UTC, which the trailing Z tells the admin page
+    if HISTORY_URL:
+        return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def init_db():
+    if HISTORY_URL:
+        return  # created once from database/schema.sql
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
@@ -93,52 +155,27 @@ def init_db():
     conn.commit()
     conn.close()
 
-    # Hosted deployments set the admin password through the environment
-    env_password = os.environ.get("OCULA_ADMIN_PASSWORD")
-    if env_password:
-        if len(env_password) >= MIN_PASSWORD_LENGTH:
-            set_admin_password(env_password)
-        else:
-            print(f"[OCULA] OCULA_ADMIN_PASSWORD ignored: use at least {MIN_PASSWORD_LENGTH} characters.", flush=True)
-
 def save_scan_record(filename: str, disease: str, confidence: float, latency_ms: float, status: str, thumbnail: str = "") -> int:
-    conn = get_connection()
-    cursor = conn.cursor()
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cursor.execute(
+    result = run((
         "INSERT INTO scans (timestamp, filename, disease, confidence, latency_ms, status, thumbnail) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (now_str, filename, disease, round(confidence, 1), round(latency_ms, 1), status, thumbnail)
-    )
-    scan_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    return scan_id
+        (current_timestamp(), filename, disease, round(confidence, 1), round(latency_ms, 1), status, thumbnail)
+    ))[0]
+    return result["last_id"]
+
 
 def get_admin_dashboard_stats() -> Dict[str, Any]:
-    conn = get_connection()
-    cursor = conn.cursor()
+    totals, by_disease, recent = run(
+        ("""
+            SELECT COUNT(*) AS total,
+                   COALESCE(SUM(timestamp LIKE ?), 0) AS today,
+                   AVG(CASE WHEN status = 'detected' THEN confidence END) AS avg_conf,
+                   COALESCE(SUM(disease IN ('Cataract', 'Uveitis')), 0) AS high_risk
+            FROM scans
+        """, (f"{current_timestamp()[:10]}%",)),
+        ("SELECT disease, COUNT(*) AS count FROM scans GROUP BY disease", ()),
+        (f"SELECT {SCAN_COLUMNS} FROM scans ORDER BY id DESC LIMIT 10", ()),
+    )
 
-    # Total scans
-    cursor.execute("SELECT COUNT(*) as total FROM scans")
-    total_scans = cursor.fetchone()["total"]
-
-    # Today's scans
-    today_prefix = datetime.datetime.now().strftime("%Y-%m-%d")
-    cursor.execute("SELECT COUNT(*) as today FROM scans WHERE timestamp LIKE ?", (f"{today_prefix}%",))
-    today_scans = cursor.fetchone()["today"]
-
-    # Average confidence
-    cursor.execute("SELECT AVG(confidence) as avg_conf FROM scans WHERE status != 'inconclusive'")
-    avg_conf_row = cursor.fetchone()
-    avg_conf = round(avg_conf_row["avg_conf"], 1) if avg_conf_row and avg_conf_row["avg_conf"] else 0.0
-
-    # High risk cases (Cataract + Uveitis)
-    cursor.execute("SELECT COUNT(*) as high_risk FROM scans WHERE disease IN ('Cataract', 'Uveitis')")
-    high_risk = cursor.fetchone()["high_risk"]
-
-    # Disease breakdown counts
-    cursor.execute("SELECT disease, COUNT(*) as count FROM scans GROUP BY disease")
-    rows = cursor.fetchall()
     disease_counts = {
         "Cataract": 0,
         "Conjunctivitis": 0,
@@ -147,57 +184,37 @@ def get_admin_dashboard_stats() -> Dict[str, Any]:
         "Uveitis": 0,
         "Inconclusive": 0
     }
-    for r in rows:
-        d_name = r["disease"]
-        if d_name in ["Eyelid", "eyelid", "Eyelid issue"]:
-            d_name = "Eyelid Disorders"
-        if d_name in disease_counts:
-            disease_counts[d_name] += r["count"]
-        else:
-            disease_counts[d_name] = r["count"]
+    for row in by_disease["rows"]:
+        name = "Eyelid Disorders" if row["disease"] in ("Eyelid", "eyelid", "Eyelid issue") else row["disease"]
+        disease_counts[name] = disease_counts.get(name, 0) + row["count"]
 
-    # Recent scans (latest 10)
-    cursor.execute("SELECT id, timestamp, filename, disease, confidence, latency_ms, status, thumbnail FROM scans ORDER BY id DESC LIMIT 10")
-    recent = [dict(r) for r in cursor.fetchall()]
-
-    conn.close()
+    summary = totals["rows"][0]
     return {
-        "total_scans": total_scans,
-        "today_scans": today_scans,
-        "avg_confidence": avg_conf,
-        "high_risk_cases": high_risk,
+        "total_scans": summary["total"],
+        "today_scans": summary["today"],
+        "avg_confidence": round(summary["avg_conf"] or 0.0, 1),
+        "high_risk_cases": summary["high_risk"],
         "disease_counts": disease_counts,
-        "recent_scans": recent,
-        "last_sync": datetime.datetime.now().strftime("%I:%M:%S %p")
+        "recent_scans": recent["rows"],
+        "last_sync": current_timestamp()
     }
 
+
 def get_scans_history(limit: int = 100, search: str = "") -> List[Dict[str, Any]]:
-    conn = get_connection()
-    cursor = conn.cursor()
-    if search:
-        query = "%" + search + "%"
-        cursor.execute(
-            "SELECT id, timestamp, filename, disease, confidence, latency_ms, status, thumbnail FROM scans WHERE filename LIKE ? OR disease LIKE ? ORDER BY id DESC LIMIT ?",
-            (query, query, limit)
-        )
-    else:
-        cursor.execute(
-            "SELECT id, timestamp, filename, disease, confidence, latency_ms, status, thumbnail FROM scans ORDER BY id DESC LIMIT ?",
-            (limit,)
-        )
-    scans = [dict(r) for r in cursor.fetchall()]
-    conn.close()
-    return scans
+    pattern = f"%{search}%"
+    return run((
+        f"SELECT {SCAN_COLUMNS} FROM scans WHERE filename LIKE ? OR disease LIKE ? ORDER BY id DESC LIMIT ?",
+        (pattern, pattern, limit)
+    ))[0]["rows"]
+
 
 def delete_scan_record(scan_id: int) -> bool:
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM scans WHERE id = ?", (scan_id,))
-    conn.commit()
-    success = cursor.rowcount > 0
-    conn.close()
-    return success
+    return run(("DELETE FROM scans WHERE id = ?", (scan_id,)))[0]["changes"] > 0
 
+
+# -------------------------------------------------------------
+# Admin account: OCULA_ADMIN_PASSWORD if set, otherwise the local database
+# -------------------------------------------------------------
 def set_admin_password(password: str) -> None:
     """Create the admin account or replace its password."""
     if len(password) < MIN_PASSWORD_LENGTH:
@@ -211,7 +228,20 @@ def set_admin_password(password: str) -> None:
     conn.commit()
     conn.close()
 
+def hash_env_password() -> Optional[str]:
+    password = os.environ.get("OCULA_ADMIN_PASSWORD", "")
+    if password and len(password) < MIN_PASSWORD_LENGTH:
+        print(f"[OCULA] OCULA_ADMIN_PASSWORD ignored: use at least {MIN_PASSWORD_LENGTH} characters.", flush=True)
+        return None
+    return hash_password(password) if password else None
+
+
+ENV_PASSWORD_HASH = hash_env_password()
+
+
 def get_password_hash(username: str) -> Optional[str]:
+    if ENV_PASSWORD_HASH or HISTORY_URL:
+        return ENV_PASSWORD_HASH if username == ADMIN_USERNAME else None
     conn = get_connection()
     row = conn.execute("SELECT password FROM admin_users WHERE username = ?", (username,)).fetchone()
     conn.close()

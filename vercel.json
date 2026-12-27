@@ -5,7 +5,7 @@
   "functions": {
     "app/server.py": {
       "maxDuration": 60,
-      "excludeFiles": "{models/best.pt,assets/results/**,docs/**,notebooks/**,scripts/**,tests/**,app/streamlit_app.py}"
+      "excludeFiles": "{models/best.pt,assets/results/**,docs/**,database/**,notebooks/**,scripts/**,tests/**,app/streamlit_app.py}"
     }
   }
 }

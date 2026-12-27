@@ -2,11 +2,19 @@
 
 AI-powered anterior ocular screening system built with **YOLOv8**, **FastAPI**, **OpenCV**, and **SQLite** to detect and classify five eye conditions from eye photographs, assess image quality with selective enhancement, and generate downloadable clinical-style PDF screening reports.
 
+**Live site:** <https://ocula-eye-screening.vercel.app>
+
+| Guide | Covers |
+|---|---|
+| This page | What OCULA does, running it on your computer, tests, model results, limitations |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Hosting on Vercel and Cloudflare, settings, admin access, releases, backups, troubleshooting |
+| [docs/API.md](docs/API.md) | Every endpoint, response fields, errors and security notes |
+
 ---
 
 ## Project Overview
 
-**OCULA** is an end-to-end computer vision web application designed for rapid preliminary screening of external and anterior eye conditions. Users can upload an eye photograph or select curated clinical sample images to receive real-time bounding-box localization, confidence scoring, care recommendations, and a one-page PDF screening report. The platform also includes an Admin Dashboard for tracking scan history, disease distribution, and high-risk cases stored in SQLite.
+**OCULA** is an end-to-end computer vision web application designed for rapid preliminary screening of external and anterior eye conditions. Users can upload an eye photograph or select curated clinical sample images to receive real-time bounding-box localization, confidence scoring, care recommendations, and a one-page PDF screening report. A private admin page tracks scan history, disease distribution and high-risk cases.
 
 ### Detectable Classes (5 Categories)
 1. **Cataract** — Lens clouding and central pupillary opacity
@@ -39,7 +47,8 @@ Ocular conditions such as cataracts, uveitis, conjunctivitis, and eyelid disorde
 - **Serving:** ONNX Runtime
 - **Backend & API:** FastAPI, Uvicorn, Python-Multipart
 - **Frontend:** HTML5, CSS3, Vanilla JavaScript (served by FastAPI), plus optional Streamlit interface
-- **Database & Reporting:** SQLite3, ReportLab (PDF generation)
+- **Hosting:** Vercel (website), Cloudflare Workers and D1 (scan history)
+- **Database & Reporting:** SQLite locally, Cloudflare D1 when hosted, ReportLab (PDF generation)
 - **Evaluation & Visualization:** scikit-learn, Pandas, Matplotlib
 
 ---
@@ -52,7 +61,7 @@ Ocular conditions such as cataracts, uveitis, conjunctivitis, and eyelid disorde
   - *Case B:* Suboptimal images undergo selective enhancement (adaptive gamma, CLAHE, bilateral filter, unsharp mask) and re-verification.
   - *Case C:* Severely degraded or non-ocular images are safely rejected with clear guidance.
 - **One-Click PDF Screening Reports:** Generates a formatted single-page PDF containing the uploaded image, prediction summary, condition overview, care recommendations, and medical disclaimer.
-- **Admin Analytics Dashboard:** Password-protected view tracking total scans, daily scans, average confidence, high-risk cases (`Cataract` / `Uveitis`), and searchable scan history.
+- **Admin Analytics Dashboard:** Private, unlinked page at `/admin` tracking total scans, daily scans, average confidence, high-risk cases (`Cataract` / `Uveitis`), and searchable scan history.
 - **Built-in Sample Screening:** Ships with 5 clinical sample images (`assets/samples/`) for instant testing without external datasets.
 
 ---
@@ -60,38 +69,51 @@ Ocular conditions such as cataracts, uveitis, conjunctivitis, and eyelid disorde
 ## Project Structure
 
 ```text
-├── .gitattributes                  # Git LFS tracking for the model files
-├── .gitignore                      # Excludes venv, cache, DBs, datasets, and temp files
-├── .streamlit/
-│   └── config.toml                 # Streamlit server settings
-├── README.md                       # Project documentation
+├── README.md
 ├── requirements.txt                # Web app dependencies
-├── requirements-dev.txt            # Tests, training, evaluation and Streamlit
-├── vercel.json                     # Vercel deployment settings
+├── requirements-dev.txt            # Tests, training, evaluation, export and Streamlit
 ├── run.bat                         # One-click Windows launcher
 ├── run_app.py                      # Cross-platform Python launcher
+├── vercel.json                     # Vercel build and function settings
+├── .python-version                 # Python version used by Vercel
+├── .vercelignore                   # Files Vercel does not need
+├── .gitattributes                  # Git LFS tracking for the model files
+├── pytest.ini
+├── .streamlit/config.toml          # Streamlit server settings
 ├── app/
-│   ├── __init__.py
-│   ├── server.py                   # FastAPI server, inference pipeline, and PDF API
-│   ├── db.py                       # SQLite schema, seeding, and dashboard queries
-│   ├── image_enhancer.py           # Image quality analysis & selective enhancement
+│   ├── server.py                   # FastAPI server, screening pipeline, PDF reports, admin login
+│   ├── detector.py                 # Model inference with ONNX Runtime
+│   ├── image_enhancer.py           # Image quality analysis and selective enhancement
+│   ├── db.py                       # Scan history (local SQLite or hosted D1) and admin password
 │   ├── streamlit_app.py            # Optional standalone Streamlit interface
+│   ├── static/                     # Styles and scripts shared by both pages
 │   └── templates/
-│       └── index.html              # Responsive OCULA web frontend & admin dashboard
+│       ├── index.html              # Public website
+│       └── admin.html              # Private admin page
+├── database/
+│   ├── schema.sql                  # Scan history table
+│   ├── worker.js                   # Cloudflare gateway to the hosted database
+│   ├── worker.test.mjs             # Gateway tests
+│   └── wrangler.jsonc              # Gateway deployment settings
 ├── assets/
-│   ├── samples/                    # 5 built-in clinical sample images
-│   └── results/                    # Training curves plot (results.png)
+│   ├── samples/                    # 5 built-in sample images
+│   └── results/results.png         # Training curves
 ├── docs/
-│   └── API.md                      # API reference and security notes
+│   ├── API.md
+│   └── DEPLOYMENT.md
 ├── models/
 │   ├── best.pt                     # Trained YOLOv8 weights (130.4 MB, Git LFS)
 │   └── ocula.onnx                  # Same model for the web app (130.1 MB, Git LFS)
 ├── notebooks/
-│   └── dataset_preparation.ipynb   # Dataset preparation, augmentation, and splitting
-└── scripts/
-    ├── evaluate_model.py           # Test-set evaluation & confusion matrix report
-    ├── generate_results_plot.py    # Generates training/validation plot from results.csv
-    └── set_admin_password.py       # Sets or changes the admin password
+│   └── dataset_preparation.ipynb   # Dataset preparation, augmentation and splitting
+├── scripts/
+│   ├── evaluate_model.py           # Test-set evaluation and confusion matrix report
+│   ├── export_onnx.py              # Converts best.pt to ocula.onnx
+│   ├── fetch_model.py              # Vercel build step that downloads the model
+│   ├── generate_results_plot.py    # Training plot from results.csv
+│   ├── set_admin_password.py       # Sets the admin password for local use
+│   └── vercel_deploy.json          # Deployment request for the live site
+└── tests/test_app.py               # API tests
 ```
 
 > **Note on `models/best.pt`:** The weights (~130.4 MB) are stored with [Git LFS](https://git-lfs.com/), already configured in `.gitattributes`. Install Git LFS before cloning, or run `git lfs pull` afterwards. Without it you get a small pointer file and the model will not load.
@@ -107,8 +129,8 @@ Ocular conditions such as cataracts, uveitis, conjunctivitis, and eyelid disorde
 ### 1. Clone the Repository
 ```bash
 git lfs install
-git clone <your-repo-url>
-cd <repo-folder>
+git clone https://github.com/ridhivaishnav/OCULA-Eye-Disease-Detection.git
+cd OCULA-Eye-Disease-Detection
 ```
 
 ### 2. Create and Activate a Virtual Environment
@@ -129,11 +151,11 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Set the Admin Password
+### 4. Set the Admin Password (Optional)
 ```bash
 python scripts/set_admin_password.py
 ```
-There is no default password, and the Admin Dashboard stays locked until you set one (at least 10 characters). Run the same command to change it, which also signs out existing sessions. Screening works without this step.
+The admin page is at `http://localhost:8501/admin`. It is not linked from the website and does not exist until you set a password (at least 10 characters). Run the same command to change it, which also signs out existing sessions. This sets the password on your computer only; see [the hosted site](docs/DEPLOYMENT.md#turn-on-the-private-admin-page) for the live one.
 
 ---
 
@@ -188,28 +210,21 @@ This needs `assets/results/results.csv`, which is not committed.
 
 ---
 
-## Deployment
+## Tests
 
-The web app runs the model with ONNX Runtime (`models/ocula.onnx`), so production needs only `requirements.txt`, not PyTorch. Regenerate that file from `best.pt` with `python scripts/export_onnx.py`.
-
-To host it on Vercel, import the repository. `vercel.json` holds the configuration, and its build step (`scripts/fetch_model.py`) downloads the model from this repository's Git LFS storage. Change the repository name in that script if you use a fork with a different model. The app also runs on any server with Uvicorn (use a single process, behind HTTPS).
-
-| Variable | Purpose | Default |
-|---|---|---|
-| `OCULA_ADMIN_PASSWORD` | Admin password (at least 10 characters). Admin stays locked without one | unset |
-| `OCULA_SECRET_KEY` | Long random string that signs admin sessions. Set it when hosting | random per start |
-| `OCULA_DB_PATH` | SQLite file location | `data/ocula_scans.db`, or `/tmp` on Vercel |
-| `OCULA_STORE_UPLOAD_DETAILS` | `1` keeps upload names and thumbnails in the history | `1`, or `0` on Vercel |
-| `OCULA_DEMO_DATA` | `1` fills an empty database with made-up scans | `0` |
-| `OCULA_ALLOWED_ORIGINS` | Comma-separated sites allowed to call the API | none |
-| `OCULA_MAX_BODY_MB` | Largest request (Vercel itself stops at 4.5 MB) | `15` |
-| `OCULA_REQUESTS_PER_MINUTE` | Screening and PDF requests per client | `30` |
-
-### Run the Tests
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest
+node --test database/worker.test.mjs
 ```
+
+The Python tests cover screening, uploads, limits, PDF reports, admin access and both databases. The second command tests the database gateway and needs Node.js 20 or newer.
+
+---
+
+## Hosting
+
+The live site runs on Vercel, with its scan history in a Cloudflare D1 database. Both are on free plans. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) explains the setup, settings, releases and backups, with every command.
 
 ---
 
@@ -218,7 +233,7 @@ python -m pytest
 ### Web Application (`http://localhost:8501`)
 - **Screening View:** Displays the uploaded or sample eye image alongside the annotated detection bounding box, predicted class, confidence percentage, clinical summary, care recommendations, and a **Download PDF Report** button.
 - **API Health Endpoint (`/api/health`):** Returns JSON indicating server readiness (`"status": "ready"`, `"model_loaded": true`) and the 5 detectable classes.
-- **Admin Dashboard:** Accessible from the UI to view scan statistics, class counts, and scan history persisted in `data/ocula_scans.db`. Sign in as `admin` with the password you set during installation.
+- **Admin Dashboard (`/admin`):** Scan statistics, class counts and scan history, stored in `data/ocula_scans.db`. Sign in as `admin` with the password you set during installation.
 - **API Reference:** See [docs/API.md](docs/API.md), or the interactive docs at `http://localhost:8501/docs`.
 
 ### Model Evaluation Metrics
@@ -248,7 +263,7 @@ Evaluated on **250 test images** across all 5 classes with `scripts/evaluate_mod
 - **Confidence is not a probability of disease.** The app shows the model's own score for its top detection. The model can be confidently wrong, especially on photos unlike its training data.
 - **Boxes do not pinpoint the problem area.** With the bundled samples, the model's box covers nearly the whole image. Read it as a label for the photo, not the location of a lesion.
 - **The non-eye check is basic.** It only rejects mostly white, nearly uniform, or very dark images, so other non-eye photos can still receive a result.
-- **Hosted scan history is temporary.** On Vercel the database lives in per-instance temporary storage, so the admin dashboard can be incomplete and resets. Use a server with a persistent disk (`OCULA_DB_PATH`) for a lasting history.
+- **Photos are not kept on the hosted site.** Its history records results only, so past photos cannot be reviewed.
 - **Not for real patient data.** See [Security notes](docs/API.md#security-notes).
 
 ---

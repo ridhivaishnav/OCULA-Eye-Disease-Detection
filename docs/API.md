@@ -1,6 +1,6 @@
 # OCULA API Reference
 
-Served by `app/server.py`, by default at `http://localhost:8501`. FastAPI also generates interactive docs at [`/docs`](http://localhost:8501/docs).
+Served by `app/server.py`, by default at `http://localhost:8501`. FastAPI also generates interactive docs at [`/docs`](http://localhost:8501/docs), which leave out the admin endpoints.
 
 > The admin statistics, history and delete endpoints require an [admin token](#admin-endpoints). All other endpoints are public. See [Security notes](#security-notes).
 
@@ -8,7 +8,8 @@ Served by `app/server.py`, by default at `http://localhost:8501`. FastAPI also g
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/` | Web interface |
+| `GET` | `/` | Public website |
+| `GET` | `/admin` | Private admin page. `404` until a password is set |
 | `GET` | `/api/health` | Server and model status |
 | `GET` | `/api/samples` | List the 5 built-in sample images |
 | `GET` | `/api/sample/{filename}` | Fetch a sample image |
@@ -55,7 +56,7 @@ Every completed request is saved to the scan history, including samples and reje
 | Field | Meaning |
 |---|---|
 | `diagnosis_status` | `detected`, `inconclusive` or `non_ocular` |
-| `scan_id` | ID of the saved record |
+| `scan_id` | ID of the saved record, or `null` if it could not be saved |
 | `detected_class` | A class from `/api/health`, `Inconclusive` or `Non-Ocular` |
 | `confidence` | Percentage from 0 to 100. See [Confidence values](#confidence-values) |
 | `detections`, `top_detection` | Boxes as `[x1, y1, x2, y2]` pixels. `confidence` is 0 to 1 here |
@@ -103,9 +104,9 @@ GET /api/admin/stats
 Authorization: Bearer <token>
 ```
 
-Tokens last 8 hours. They also end on logout or password change, and on restart unless `OCULA_SECRET_KEY` is set. A missing or invalid token returns `401`.
+Tokens last 8 hours. They also end on logout or password change, and on restart unless `OCULA_SECRET_KEY` or `OCULA_ADMIN_PASSWORD` is set. A missing or invalid token returns `401`.
 
-- `POST /api/admin/login` returns `401` for wrong credentials, `429` after 5 failed attempts within a minute from one address, and `503` if no password is set.
+- `POST /api/admin/login` returns `401` for wrong credentials, `429` after 5 failed attempts within a minute from one address, and `404` if no password is set.
 - `GET /api/admin/stats` returns totals, today's scans, average confidence, high-risk count (Cataract and Uveitis), counts per class and the 10 latest scans.
 - `GET /api/admin/scans` accepts `q` (matches filename or condition) and `limit` (default 100, up to 1000).
 - `DELETE /api/admin/scans/{scan_id}` returns `404` if the record does not exist.
@@ -114,6 +115,8 @@ Tokens last 8 hours. They also end on logout or password change, and on restart 
 
 - Passwords are stored as salted scrypt hashes. Old `admin123` accounts are removed on startup.
 - Requests over the size limit get `413`, and clients that send too many get `429`. These counters are kept in memory for each server instance, so they are a basic safeguard and not full abuse protection.
+- The hosted database accepts requests only from this project's production site, verified with a token that Vercel signs. No database password exists. See [DEPLOYMENT.md](DEPLOYMENT.md#how-it-fits-together).
+- The admin page is unlinked and kept out of search engines, but its address is in this public repository. A strong password is what protects it.
 - Logging out ends a session on the instance that handles the request. Changing the password or `OCULA_SECRET_KEY` ends every session.
 - Other websites cannot call the API unless listed in `OCULA_ALLOWED_ORIGINS`.
 - Vercel serves the app over HTTPS. When running it yourself, put it behind an HTTPS proxy before exposing it.

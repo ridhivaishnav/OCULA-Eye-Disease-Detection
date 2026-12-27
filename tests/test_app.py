@@ -1,6 +1,7 @@
 """API tests. Run: python -m pytest"""
 import base64
 import io
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -14,7 +15,7 @@ os.environ["OCULA_STORE_UPLOAD_DETAILS"] = "0"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import server  # noqa: E402
+from app import db, server  # noqa: E402
 
 SAMPLES = Path(__file__).resolve().parent.parent / "assets" / "samples"
 
@@ -136,3 +137,62 @@ def test_page_and_headers(client):
     assert res.status_code == 200
     assert "frame-ancestors 'none'" in res.headers["content-security-policy"]
     assert "access-control-allow-origin" not in res.headers
+
+
+def test_public_site_does_not_mention_admin(client):
+    for path in ("/", "/static/common.js", "/openapi.json"):
+        res = client.get(path)
+        assert res.status_code == 200 and "admin" not in res.text.lower(), path
+
+
+def test_admin_page_is_hidden_until_a_password_is_set(client, monkeypatch):
+    res = client.get("/admin")
+    assert res.status_code == 200 and "noindex" in res.headers["x-robots-tag"]
+    monkeypatch.setattr(server, "get_password_hash", lambda username: None)
+    assert client.get("/admin").status_code == 404
+    assert client.post("/api/admin/login", json={"username": "admin", "password": ""}).status_code == 404
+
+
+def test_statistics_search_and_delete(client):
+    headers = login(client)
+    before = client.get("/api/admin/stats", headers=headers).json()["data"]
+    scan_id = client.post("/api/detect?sample_name=eyelid_sample.jpeg").json()["scan_id"]
+    after = client.get("/api/admin/stats", headers=headers).json()["data"]
+    assert after["total_scans"] == before["total_scans"] + 1
+    assert after["today_scans"] == before["today_scans"] + 1
+    assert after["disease_counts"]["Eyelid Disorders"] == before["disease_counts"]["Eyelid Disorders"] + 1
+    assert after["avg_confidence"] > 90
+    found = client.get("/api/admin/scans?q=eyelid_sample", headers=headers).json()["scans"]
+    assert found[0]["id"] == scan_id
+    assert client.delete(f"/api/admin/scans/{scan_id}", headers=headers).status_code == 200
+    assert client.delete(f"/api/admin/scans/{scan_id}", headers=headers).status_code == 404
+
+
+def test_hosted_database(client, monkeypatch):
+    """The gateway receives the caller's Vercel token and the same SQL as the local database."""
+    tokens = []
+
+    def fake_gateway(request, timeout):
+        assert request.full_url == "https://history.example/query"
+        tokens.append(request.get_header("Authorization"))
+        statements = [(s["sql"], s["params"]) for s in json.loads(request.data)["statements"]]
+        return io.BytesIO(json.dumps({"results": db.run_local(statements)}).encode())
+
+    monkeypatch.setattr(db, "HISTORY_URL", "https://history.example")
+    monkeypatch.setattr(db.urllib.request, "urlopen", fake_gateway)
+    vercel = {"x-vercel-oidc-token": "signed-by-vercel"}
+    scan_id = client.post("/api/detect?sample_name=normal_sample.jpg", headers=vercel).json()["scan_id"]
+    headers = {**login(client), **vercel}
+    newest = client.get("/api/admin/scans", headers=headers).json()["scans"][0]
+    assert newest["id"] == scan_id and newest["timestamp"].endswith("Z")
+    assert client.get("/api/admin/stats", headers=headers).json()["data"]["today_scans"] > 0
+    assert set(tokens) == {"Bearer signed-by-vercel"}
+
+
+def test_screening_works_when_the_database_is_down(client, monkeypatch):
+    def broken(*statements):
+        raise OSError("database is down")
+
+    monkeypatch.setattr(db, "run", broken)
+    body = client.post("/api/detect?sample_name=normal_sample.jpg").json()
+    assert body["detected_class"] == "Normal" and body["scan_id"] is None

@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 import uvicorn
 import numpy as np
 import cv2
@@ -45,7 +46,8 @@ from app.db import (
     verify_admin,
     get_password_hash,
     ADMIN_USERNAME,
-    IS_VERCEL
+    IS_VERCEL,
+    vercel_token
 )
 
 # Import selective image quality assessment and enhancement module
@@ -58,6 +60,7 @@ MODEL_PATH = ROOT_DIR / "models" / "ocula.onnx"
 TESTING_DIR = ROOT_DIR / "data" / "Dataset_original" / "Testing"
 SAMPLES_DIR = ROOT_DIR / "assets" / "samples"
 HTML_FILE = BASE_DIR / "templates" / "index.html"
+ADMIN_HTML_FILE = BASE_DIR / "templates" / "admin.html"
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -589,6 +592,22 @@ class BodyLimitMiddleware:
 app.add_middleware(BodyLimitMiddleware)
 
 
+class VercelTokenMiddleware:
+    """Make the identity token Vercel adds to each request available to the database client."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            vercel_token.set(dict(scope["headers"]).get(b"x-vercel-oidc-token", b"").decode("latin-1"))
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(VercelTokenMiddleware)
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -795,6 +814,15 @@ async def detect_image(request: Request):
     return await run_in_threadpool(screen_image, pil_img, uploaded_filename[:200], is_sample)
 
 
+def record_scan(**scan) -> Optional[int]:
+    """Save a scan. A database problem must not stop the visitor from getting a result."""
+    try:
+        return save_scan_record(**scan)
+    except Exception:
+        logger.exception("[OCULA] Could not save the scan")
+        return None
+
+
 def screen_image(pil_img: Image.Image, uploaded_filename: str, is_sample: bool) -> Dict[str, Any]:
     """Check quality, run the model, record the scan and build the API response."""
     t0 = time.time()
@@ -808,7 +836,7 @@ def screen_image(pil_img: Image.Image, uploaded_filename: str, is_sample: bool) 
         thumb_b64 = create_thumbnail_b64(pil_img)
         latency_ms = round((time.time() - t0) * 1000, 1)
 
-        scan_id = save_scan_record(
+        scan_id = record_scan(
             filename=uploaded_filename,
             disease="Non-Ocular",
             confidence=0.0,
@@ -843,7 +871,7 @@ def screen_image(pil_img: Image.Image, uploaded_filename: str, is_sample: bool) 
         thumb_b64 = create_thumbnail_b64(pil_img)
         latency_ms = round((time.time() - t0) * 1000, 1)
 
-        scan_id = save_scan_record(
+        scan_id = record_scan(
             filename=uploaded_filename,
             disease="Inconclusive",
             confidence=0.0,
@@ -914,7 +942,7 @@ def screen_image(pil_img: Image.Image, uploaded_filename: str, is_sample: bool) 
     thumb_b64 = create_thumbnail_b64(pil_img)
 
     # 7. Record Scan into SQLite Database
-    scan_id = save_scan_record(
+    scan_id = record_scan(
         filename=uploaded_filename,
         disease=detected_class,
         confidence=confidence_val,
@@ -1005,8 +1033,18 @@ MAX_LOGIN_FAILURES = 5
 LOCKOUT_SECONDS = 60
 
 # Sessions are signed tokens, so any server instance with the same secret accepts them.
-# Without OCULA_SECRET_KEY a random secret is used and a restart signs everyone out.
-SECRET_KEY = (os.environ.get("OCULA_SECRET_KEY") or secrets.token_hex(32)).encode("utf-8")
+# The secret comes from OCULA_SECRET_KEY, else from the hosted admin password. With neither, it is
+# random and a restart signs everyone out.
+def session_secret() -> bytes:
+    if os.environ.get("OCULA_SECRET_KEY"):
+        return os.environ["OCULA_SECRET_KEY"].encode("utf-8")
+    if os.environ.get("OCULA_ADMIN_PASSWORD"):
+        return hashlib.scrypt(os.environ["OCULA_ADMIN_PASSWORD"].encode("utf-8"),
+                              salt=b"ocula-admin-session", n=2**14, r=8, p=1)
+    return secrets.token_bytes(32)
+
+
+SECRET_KEY = session_secret()
 revoked_tokens: Dict[str, float] = {}  # token -> expiry, for tokens ended by logout
 login_failures: Dict[str, List[float]] = {}  # client address -> recent failure times
 
@@ -1039,17 +1077,14 @@ def require_admin(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Admin login required", headers={"WWW-Authenticate": "Bearer"})
 
 
-@app.post("/api/admin/login")
+@app.post("/api/admin/login", include_in_schema=False)
 async def admin_login(request: Request):
     body = await read_json_object(request)
     username = str(body.get("username", "")).strip().lower()
     password = str(body.get("password", ""))[:1024]
 
     if get_password_hash(ADMIN_USERNAME) is None:
-        return JSONResponse(
-            status_code=503,
-            content={"status": "error", "message": "No admin password is set. Set OCULA_ADMIN_PASSWORD or run scripts/set_admin_password.py on the server."}
-        )
+        raise HTTPException(status_code=404)
 
     now = time.time()
     client = client_address(request)
@@ -1085,7 +1120,7 @@ async def admin_login(request: Request):
     }
 
 
-@app.post("/api/admin/logout")
+@app.post("/api/admin/logout", include_in_schema=False)
 async def admin_logout(request: Request):
     """End the current admin session."""
     token = get_bearer_token(request)
@@ -1097,21 +1132,21 @@ async def admin_logout(request: Request):
     return {"status": "success"}
 
 
-@app.get("/api/admin/stats", dependencies=[Depends(require_admin)])
+@app.get("/api/admin/stats", include_in_schema=False, dependencies=[Depends(require_admin)])
 def admin_stats():
     """Retrieve actual stored scan statistics from SQLite database."""
     stats = get_admin_dashboard_stats()
     return {"status": "success", "data": stats}
 
 
-@app.get("/api/admin/scans", dependencies=[Depends(require_admin)])
+@app.get("/api/admin/scans", include_in_schema=False, dependencies=[Depends(require_admin)])
 def admin_scans(q: str = Query("", max_length=200), limit: int = Query(100, ge=1, le=1000)):
     """Retrieve actual recorded scans history list."""
     scans = get_scans_history(limit=limit, search=q)
     return {"status": "success", "count": len(scans), "scans": scans}
 
 
-@app.delete("/api/admin/scans/{scan_id}", dependencies=[Depends(require_admin)])
+@app.delete("/api/admin/scans/{scan_id}", include_in_schema=False, dependencies=[Depends(require_admin)])
 def delete_scan(scan_id: int):
     """Delete a scan record by ID."""
     success = delete_scan_record(scan_id)
@@ -1223,6 +1258,15 @@ async def serve_home():
         return HTMLResponse("<h1>index.html not found</h1>", status_code=404)
     with open(HTML_FILE, "r", encoding="utf-8") as f:
         return HTMLResponse(content=f.read())
+
+
+@app.get("/admin", response_class=HTMLResponse, include_in_schema=False)
+def serve_admin():
+    """Private admin page. It is not linked anywhere and does not exist until a password is set."""
+    if get_password_hash(ADMIN_USERNAME) is None:
+        raise HTTPException(status_code=404)
+    return HTMLResponse(ADMIN_HTML_FILE.read_text(encoding="utf-8"), headers={
+        "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
 
 
 def open_browser_when_ready(port: int):

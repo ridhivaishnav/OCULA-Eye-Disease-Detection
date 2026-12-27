@@ -1,0 +1,17 @@
+{
+  // Fill in the three values marked <...> before running wrangler. See docs/DEPLOYMENT.md.
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "ocula-history",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "vars": {
+    "VERCEL_TEAM": "<vercel-team-slug>",
+    "VERCEL_PROJECT": "<vercel-project-name>"
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "ocula-history", "database_id": "<d1-database-id>" }
+  ]
+}
